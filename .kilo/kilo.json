@@ -1,0 +1,17 @@
+﻿{
+  "$schema": "https://app.kilo.ai/config.json",
+  "mcp": {
+    "kde-desktop": {
+      "type": "local",
+      "command": [
+        "python",
+        "C:/Users/Tapas/Documents/projects/Dubai_competetion_projects/experiment/computer_for_agent/debian_making/kde_mcp_server.py"
+      ],
+      "environment": {
+        "KDE_CONTAINER": "debian-kde",
+        "KDE_DISPLAY": ":1"
+      },
+      "enabled": true
+    }
+  }
+}
