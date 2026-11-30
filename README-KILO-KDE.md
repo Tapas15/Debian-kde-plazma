@@ -22,7 +22,13 @@ MCP tools: `desktop_info`, `desktop_screenshot`, `desktop_observe`, `desktop_mou
 
 Quick detection/action: `desktop_fast_action` does fast deterministic capture+decision+action (OpenCV template/color heuristics or RapidOCR text, with optional ROI). `desktop_detect_text` uses RapidOCR for labeled UI. `desktop_click`/`desktop_move`/`desktop_drag` support `human=false` fast motion (default path is direct). `desktop_pyautogui` runs PyAutoGUI scripts on `DISPLAY=:1` for quick scripted control.
 
-## Deterministic workflow recording/replay
+## Speed improvements (implemented)
+
+- **Persistent vision worker** (`kde_vision_worker.py`): runs inside `debian-kde` via `/opt/openadapt-venv/bin/python`, keeps RapidOCR loaded. `desktop_detect_text` and `desktop_fast_action` use it through `_vision_worker_call`.
+- **ROI-first**: pass `region=[x1,y1,x2,y2]` to `desktop_detect_text`/`desktop_fast_action` to scan only a small area.
+- **Hot path**: capture+detect happens in-container; only target JSON returns. Use template/color/known coords for fastest deterministic clicks; use OCR worker when text is needed.
+
+Measured on live desktop: worker ready immediately; first OCR call includes model warmup/init, repeated OCR calls are much faster (worker keeps model loaded). Full-screen OCR still costs seconds depending on screen content; ROI reduces it.
 
 Workflows are saved in `.kilo/workflows/*.json`. They are deterministic step lists (tool + args) and only auto-run when `verified=true`.
 

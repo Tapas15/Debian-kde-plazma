@@ -7,7 +7,7 @@ it falls back to docker exec + xdotool/scrot against KDE_CONTAINER (default debi
 """
 from __future__ import annotations
 
-import base64, json, os, subprocess, time, urllib.request, math, random
+import base64, json, os, subprocess, time, urllib.request, math, random, threading, queue, atexit
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -16,8 +16,13 @@ CONTAINER = os.environ.get("KDE_CONTAINER", "debian-kde")
 DISPLAY = os.environ.get("KDE_DISPLAY", ":1")
 API_URL = os.environ.get("KDE_CONTROL_URL")
 API_TOKEN = os.environ.get("KDE_CONTROL_TOKEN") or os.environ.get("SANDBAR_TOKEN")
+WORKER_PATH = "/tmp/kde_vision_worker.py"
+WORKER_LOCAL = os.path.join(os.path.dirname(__file__), "kde_vision_worker.py")
 
 mcp = FastMCP("kde-desktop")
+
+_VISION_WORKER = None
+_VISION_LOCK = threading.Lock()
 
 
 def _docker(cmd: list[str], capture: bool = True, timeout: int = 30) -> subprocess.CompletedProcess:
@@ -32,6 +37,93 @@ def _docker_sh(script: str, timeout: int = 30) -> subprocess.CompletedProcess:
         ["docker", "exec", "-e", f"DISPLAY={DISPLAY}", CONTAINER, "bash", "-lc", script],
         capture_output=True, text=True, timeout=timeout,
     )
+
+
+def _ensure_vision_worker() -> subprocess.Popen:
+    global _VISION_WORKER
+    with _VISION_LOCK:
+        if _VISION_WORKER and _VISION_WORKER.poll() is None:
+            return _VISION_WORKER
+        # copy worker script into container
+        subprocess.run(["docker", "cp", WORKER_LOCAL, f"{CONTAINER}:{WORKER_PATH}"], check=True, capture_output=True, text=True)
+        cmd = ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", "-e", "XAUTHORITY=/config/.Xauthority",
+               CONTAINER, "/opt/openadapt-venv/bin/python", "-u", WORKER_PATH]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        # wait for ready line
+        try:
+            ready = proc.stdout.readline()
+            obj = json.loads(ready) if ready else {}
+            if not obj.get("ready"):
+                raise RuntimeError(f"vision worker not ready: {ready[:200]}")
+        except Exception as e:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise RuntimeError(f"vision worker failed to start: {e}")
+        _VISION_WORKER = proc
+        return _VISION_WORKER
+
+
+def _vision_worker_call(req: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
+    with _VISION_LOCK:
+        proc = _ensure_vision_worker()
+        try:
+            assert proc.stdin and proc.stdout
+            proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+            # simple blocking readline; worker returns one JSON line per request
+            line = queue.Queue()
+            def read_line():
+                try:
+                    line.put(proc.stdout.readline())
+                except Exception as e:
+                    line.put(e)
+            t = threading.Thread(target=read_line, daemon=True)
+            t.start()
+            t.join(timeout)
+            if t.is_alive():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                global _VISION_WORKER
+                _VISION_WORKER = None
+                return {"ok": False, "error": f"vision worker timeout after {timeout}s"}
+            item = line.get()
+            if isinstance(item, Exception):
+                raise item
+            if not item:
+                raise RuntimeError("vision worker closed stdout")
+            return json.loads(item)
+        except Exception as e:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            _VISION_WORKER = None
+            return {"ok": False, "error": str(e)}
+
+
+def _stop_vision_worker():
+    global _VISION_WORKER
+    with _VISION_LOCK:
+        proc = _VISION_WORKER
+        _VISION_WORKER = None
+        if proc and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+atexit.register(_stop_vision_worker)
 
 
 def _api(method: str, path: str, body: dict | None = None, timeout: int = 130) -> dict:
@@ -313,14 +405,17 @@ def desktop_clipboard_set(text: str) -> str:
 
 
 
-@mcp.tool(description="Fast OCR text detection from screenshot using RapidOCR. Optionally filter by query substring.")
-def desktop_detect_text(query: str | None = None, max_items: int = 40) -> dict[str, Any]:
+@mcp.tool(description="Fast OCR text detection from screenshot using RapidOCR. Optionally filter by query substring. Uses persistent in-container worker for speed.")
+def desktop_detect_text(query: str | None = None, max_items: int = 40, region: list[int] | None = None) -> dict[str, Any]:
+    res = _vision_worker_call({"cmd": "detect_text", "query": query, "max_items": max_items, "region": region}, timeout=60)
+    if res.get("ok"):
+        return res
+    # fallback: legacy host/container one-shot path
     png = _screenshot_png()
     try:
         items = _detect_text_boxes(png, query=query, max_items=max(1, min(max_items, 100)))
-        return {"count": len(items), "query": query, "items": items}
+        return {"count": len(items), "query": query, "items": items, "fallback": "host"}
     except Exception:
-        # fallback: run RapidOCR inside container venv (has rapidocr-onnxruntime)
         b64 = base64.b64encode(png).decode()
         q = (query or "").lower().strip()
         lim = max(1, min(max_items, 100))
@@ -342,8 +437,9 @@ def desktop_detect_text(query: str | None = None, max_items: int = 40) -> dict[s
         )
         out = _container_venv_python(script, timeout=60)
         if out.get("result"):
+            out["result"]["fallback"] = "container"
             return out["result"]
-        return {"count": 0, "query": query, "items": [], "error": out.get("stderr", "")[-500:]}
+        return {"count": 0, "query": query, "items": [], "error": out.get("stderr", "")[-500:], "worker_error": res.get("error")}
 
 
 
@@ -436,7 +532,7 @@ def desktop_pyautogui(code: str, timeout: int = 60) -> dict[str, Any]:
     return _pyautogui_code(wrapped, timeout=timeout)
 
 
-@mcp.tool(description="Fast deterministic screen action: capture with OpenCV, find target by text/color/template, click immediately. No deep checks. strategy: auto|text|color|template")
+@mcp.tool(description="Fast deterministic screen action: capture with OpenCV, find target by text/color/template, click immediately. Uses persistent worker. No deep checks. strategy: auto|text|color|template")
 def desktop_fast_action(
     action: str = "click",
     text: str | None = None,
@@ -449,139 +545,32 @@ def desktop_fast_action(
     human: bool = False,
     duration: float = 0.45,
 ) -> dict[str, Any]:
-    """Run in-container OpenCV+RapidOCR for fast deterministic targeting, then act via xdotool."""
-    # Build in-container script; uses numpy/PIL/RapidOCR in openadapt venv.
-    # Capture via scrot for reliability (cv2 may be namespace pkg in venv).
+    """Run in-container persistent vision worker for fast deterministic targeting, then act via xdotool."""
     act = action if action in ("click", "move", "double", "right") else "click"
-    btn = {"click": "left", "double": "double", "right": "right", "move": "left"}.get(act, button)
-    params = {
-        "text": text, "template_path": template_path, "color": color,
+    req = {
+        "cmd": "fast_action", "text": text, "template_path": template_path, "color": color,
         "region": region, "strategy": strategy, "threshold": threshold,
     }
-    script = r'''
-import base64, json, io, os, subprocess, sys, time
-import numpy as np
-from PIL import Image
-t0=time.time()
-subprocess.run(['scrot','-o','/tmp/kde_fast.png'], check=True, capture_output=True)
-img = np.array(Image.open('/tmp/kde_fast.png').convert('RGB'))
-h,w = img.shape[:2]
-params = json.loads(r"""''' + json.dumps(params).replace('"""', '\\"\\"\\"') + r'''""")
-text = params.get('text')
-template_path = params.get('template_path')
-color = params.get('color')
-region = params.get('region')
-strategy = params.get('strategy','auto')
-threshold = float(params.get('threshold',0.8))
-rx1,ry1,rx2,ry2 = 0,0,w,h
-if region and len(region)==4:
-    rx1,ry1,rx2,ry2 = [int(v) for v in region]
-    rx1,ry1=max(0,rx1),max(0,ry1); rx2,ry2=min(w,rx2),min(h,ry2)
-roi = img[ry1:ry2, rx1:rx2]
-rh,rw = roi.shape[:2]
-candidates = []
-method = None
-
-def add(x,y,score,src,label=''):
-    candidates.append({'cx':int(x),'cy':int(y),'score':float(score),'source':src,'label':label})
-
-# 1) template match if provided and cv2 available
-if template_path and (strategy in ('auto','template')):
-    try:
-        import cv2
-        tmpl = cv2.imread(template_path, cv2.IMREAD_COLOR)
-        if tmpl is not None:
-            tr = cv2.cvtColor(roi[:,:,::-1], cv2.COLOR_BGR2RGB)
-            tb = cv2.cvtColor(tmpl, cv2.COLOR_BGR2RGB)
-            res = cv2.matchTemplate(tr, tb, cv2.TM_CCOEFF_NORMED)
-            _, maxv, _, maxloc = cv2.minMaxLoc(res)
-            if maxv >= threshold:
-                th,tw = tb.shape[:2]
-                add(rx1+maxloc[0]+tw//2, ry1+maxloc[1]+th//2, maxv, 'template', os.path.basename(template_path))
-                method='template'
-    except Exception as e:
-        pass
-
-# 2) text via RapidOCR
-if not candidates and text and (strategy in ('auto','text')):
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-        ocr = RapidOCR()
-        res,_ = ocr(roi)
-        q = text.lower().strip()
-        best = None
-        for line in (res or []):
-            box, t, score = line[0], str(line[1]), float(line[2])
-            tl = t.lower()
-            if q not in tl: continue
-            xs=[int(p[0]) for p in box]; ys=[int(p[1]) for p in box]
-            x1,x2,y1,y2=min(xs),max(xs),min(ys),max(ys)
-            cx,cy = rx1+(x1+x2)//2, ry1+(y1+y2)//2
-            # prefer exact/shorter match
-            rank = (0 if tl==q else 1 if tl.startswith(q) else 2, -score)
-            cand = (rank, {'cx':cx,'cy':cy,'score':score,'source':'ocr','label':t,'box':[rx1+x1,ry1+y1,rx1+x2,ry1+y2]})
-            if best is None or cand[0] < best[0]: best = cand
-        if best:
-            candidates.append(best[1]); method='ocr'
-    except Exception as e:
-        pass
-
-# 3) color heuristic
-if not candidates and (color or strategy=='color'):
-    c = (color or '').lower().strip()
-    R,G,B = roi[:,:,0].astype(np.int16), roi[:,:,1].astype(np.int16), roi[:,:,2].astype(np.int16)
-    mask = None
-    if c.startswith('#') and len(c)==7:
-        hr,hg,hb = int(c[1:3],16), int(c[3:5],16), int(c[5:7],16)
-        mask = (np.abs(R-hr)<45)&(np.abs(G-hg)<45)&(np.abs(B-hb)<45)
-    elif c == 'blue':
-        mask = (B>170)&(R<130)&(G>70)&(G<190)
-    elif c == 'red':
-        mask = (R>170)&(G<120)&(B<120)
-    elif c == 'green':
-        mask = (G>150)&(R<140)&(B<140)
-    elif c == 'white':
-        mask = (R>240)&(G>240)&(B>240)
-    if mask is not None:
-        ys,xs = np.where(mask)
-        if len(xs) > 20:
-            # pick largest connected-ish blob by simple grid binning
-            bx,by = xs//16, ys//16
-            bins = {}
-            for x,y,bbx,bby in zip(xs,ys,bx,by):
-                k=(int(bbx),int(bby)); bins.setdefault(k,[]).append((int(x),int(y)))
-            bestk = max(bins, key=lambda k: len(bins[k]))
-            pts = bins[bestk]
-            cx = int(sum(p[0] for p in pts)/len(pts)) + rx1
-            cy = int(sum(p[1] for p in pts)/len(pts)) + ry1
-            add(cx,cy,min(1.0,len(pts)/500.0),'color',c)
-            method='color'
-
-out = {'ok': bool(candidates), 'method': method, 'candidates': candidates[:5], 'resolution': {'width':w,'height':h}, 'ms': int((time.time()-t0)*1000)}
-print(json.dumps(out))
-'''
-    r = _container_venv_python(script, timeout=max(15, 30))
-    if r.get("exit_code") != 0 and not r.get("result"):
-        return {"ok": False, "error": r.get("stderr", "")[-800:], "stdout": r.get("stdout", "")[-400:]}
-    res = r.get("result") or {}
-    if not res.get("ok") or not res.get("candidates"):
+    res = _vision_worker_call(req, timeout=max(15, 60))
+    if not res.get("ok"):
         return {"ok": False, "reason": "no target", **res}
-    target = res["candidates"][0]
+    candidates = res.get("candidates") or []
+    if not candidates:
+        return {"ok": False, "reason": "no target", **res}
+    target = candidates[0]
     x, y = int(target["cx"]), int(target["cy"])
     did = action
-    human = bool(params.get("human", False)) if isinstance(params, dict) else False
-    dur = float(params.get("duration", 0.45)) if isinstance(params, dict) else 0.45
     if action == "move":
-        if human: _human_move(x, y, duration=dur)
+        if human: _human_move(x, y, duration=duration)
         else: _docker(["xdotool", "mousemove", str(x), str(y)])
     elif action == "double":
-        if human: _human_move(x, y, duration=dur)
+        if human: _human_move(x, y, duration=duration)
         _docker(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "2", "1"])
     elif action == "right":
-        if human: _human_move(x, y, duration=dur)
+        if human: _human_move(x, y, duration=duration)
         _docker(["xdotool", "mousemove", str(x), str(y), "click", "3"])
     else:
-        if human: _human_move(x, y, duration=dur)
+        if human: _human_move(x, y, duration=duration)
         _docker(["xdotool", "mousemove", str(x), str(y), "click", "1"])
         did = "click"
     return {"ok": True, "action": did, "x": x, "y": y, "target": target, "method": res.get("method"), "ms": res.get("ms"), "resolution": res.get("resolution"), "human": human}
