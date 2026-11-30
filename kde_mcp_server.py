@@ -453,6 +453,11 @@ def _get_laya():
     return _LAYA_AGENT
 
 
+@mcp.tool(description="Detect objects with Mirage (persistent worker). Returns objects with score >= min_score. Use for semantic visual targets like dog/car.")
+def desktop_detect_objects(query: str | None = None, min_score: float = 0.5, max_objects: int = 20, region: list[int] | None = None) -> dict[str, Any]:
+    return _vision_worker_call({"cmd": "detect_objects", "query": query, "min_score": min_score, "max_objects": max_objects, "region": region}, timeout=120)
+
+
 @mcp.tool(description="Decide which observed candidate matches a goal using Laya (typed choice). Candidates: list of {id,label,cx,cy,...}. Returns selected candidate + confidence.")
 def desktop_decide(goal: str, candidates: list[dict[str, Any]], threshold: float = 0.7) -> dict[str, Any]:
     if not candidates:
@@ -532,7 +537,7 @@ def desktop_pyautogui(code: str, timeout: int = 60) -> dict[str, Any]:
     return _pyautogui_code(wrapped, timeout=timeout)
 
 
-@mcp.tool(description="Fast deterministic screen action: capture with OpenCV, find target by text/color/template, click immediately. Uses persistent worker. No deep checks. strategy: auto|text|color|template")
+@mcp.tool(description="Fast deterministic screen action: capture with OpenCV, find target by text/color/template, click immediately. Uses persistent worker. No deep checks. strategy: auto|text|color|template|object")
 def desktop_fast_action(
     action: str = "click",
     text: str | None = None,
@@ -544,14 +549,28 @@ def desktop_fast_action(
     button: str = "left",
     human: bool = False,
     duration: float = 0.45,
+    min_score: float = 0.5,
 ) -> dict[str, Any]:
     """Run in-container persistent vision worker for fast deterministic targeting, then act via xdotool."""
     act = action if action in ("click", "move", "double", "right") else "click"
-    req = {
-        "cmd": "fast_action", "text": text, "template_path": template_path, "color": color,
-        "region": region, "strategy": strategy, "threshold": threshold,
-    }
-    res = _vision_worker_call(req, timeout=max(15, 60))
+    # object/mirage strategy: semantic visual target
+    if strategy in ("object", "mirage"):
+        det = _vision_worker_call({"cmd": "detect_objects", "query": text, "min_score": min_score, "max_objects": 20, "region": region}, timeout=120)
+        candidates = det.get("items") or []
+        if not candidates:
+            return {"ok": False, "reason": "no target", **det}
+        target = candidates[0]
+        res = {"ok": True, "method": "mirage", "candidates": candidates, "ms": det.get("ms"), "resolution": det.get("resolution")}
+    else:
+        req = {
+            "cmd": "fast_action", "text": text, "template_path": template_path, "color": color,
+            "region": region, "strategy": strategy, "threshold": threshold,
+        }
+        res = _vision_worker_call(req, timeout=max(15, 60))
+        if (not res.get("ok") or not (res.get("candidates") or [])) and strategy == "auto" and text:
+            det = _vision_worker_call({"cmd": "detect_objects", "query": text, "min_score": min_score, "max_objects": 20, "region": region}, timeout=120)
+            if det.get("ok") and det.get("items"):
+                res = {"ok": True, "method": "mirage", "candidates": det.get("items"), "ms": det.get("ms"), "resolution": det.get("resolution")}
     if not res.get("ok"):
         return {"ok": False, "reason": "no target", **res}
     candidates = res.get("candidates") or []

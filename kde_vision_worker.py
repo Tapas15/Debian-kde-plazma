@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Persistent KDE vision/action worker. Runs inside debian-kde container.
 Reads JSON lines from stdin, writes JSON lines to stdout.
-Keeps RapidOCR loaded for fast repeated detection.
+Keeps RapidOCR and Mirage loaded for fast repeated detection.
 """
 import base64, io, json, os, subprocess, sys, time, traceback
 
 os.environ.setdefault("DISPLAY", ":1")
+os.environ.setdefault("HF_HOME", "/config/.cache/huggingface")
+os.environ.setdefault("XDG_CACHE_HOME", "/config/.cache")
 
 _OCR = None
+_MIRAGE = None
 
 
 def get_ocr():
@@ -16,6 +19,14 @@ def get_ocr():
         from rapidocr_onnxruntime import RapidOCR
         _OCR = RapidOCR()
     return _OCR
+
+
+def get_mirage():
+    global _MIRAGE
+    if _MIRAGE is None:
+        import cactus
+        _MIRAGE = cactus.Mirage()
+    return _MIRAGE
 
 
 def capture(region=None):
@@ -158,6 +169,43 @@ def fast_action(req):
             "resolution": {"width": w, "height": h}, "ms": int((time.time() - t0) * 1000)}
 
 
+def detect_objects(req):
+    t0 = time.time()
+    query = (req.get("query") or "").lower().strip()
+    min_score = float(req.get("min_score", 0.5))
+    max_objects = max(1, min(int(req.get("max_objects", 20)), 50))
+    region = req.get("region")
+    img, w, h, (rx1, ry1, rx2, ry2), roi = capture(region)
+    # Mirage expects path/bytes/image; save ROI for speed when region given
+    path = "/tmp/kde_worker_mirage.png"
+    from PIL import Image
+    Image.fromarray(roi).save(path)
+    m = get_mirage()
+    r = m.describe(path, sections=["objects"], fields=["bbox", "score", "description", "position"], max_objects=max_objects)
+    items = []
+    for o in r.get("objects", []) or []:
+        score = float(o.get("score", 0))
+        name = str(o.get("name", ""))
+        if score < min_score:
+            continue
+        if query and query not in name.lower():
+            continue
+        bbox = o.get("bbox") or [0, 0, 0, 0]
+        x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+        # bbox is 0-1000 relative to described image (ROI)
+        rh, rw = roi.shape[:2]
+        px1, py1, px2, py2 = int(x1 * rw / 1000), int(y1 * rh / 1000), int(x2 * rw / 1000), int(y2 * rh / 1000)
+        ax1, ay1, ax2, ay2 = rx1 + px1, ry1 + py1, rx1 + px2, ry1 + py2
+        items.append({
+            "name": name, "score": score, "description": o.get("description"),
+            "x1": ax1, "y1": ay1, "x2": ax2, "y2": ay2,
+            "cx": (ax1 + ax2) // 2, "cy": (ay1 + ay2) // 2,
+        })
+    items.sort(key=lambda c: (-c["score"], -((c["x2"] - c["x1"]) * (c["y2"] - c["y1"]))))
+    return {"ok": bool(items), "count": len(items), "query": req.get("query"), "items": items,
+            "resolution": {"width": w, "height": h}, "ms": int((time.time() - t0) * 1000)}
+
+
 def main():
     # signal ready
     sys.stdout.write(json.dumps({"ok": True, "ready": True}) + "\n")
@@ -173,6 +221,8 @@ def main():
                 resp = {"ok": True, "pong": True}
             elif cmd == "detect_text":
                 resp = detect_text(req)
+            elif cmd == "detect_objects":
+                resp = detect_objects(req)
             elif cmd == "fast_action":
                 resp = fast_action(req)
             elif cmd == "quit":
