@@ -8,6 +8,7 @@ it falls back to docker exec + xdotool/scrot against KDE_CONTAINER (default debi
 from __future__ import annotations
 
 import base64, json, os, subprocess, time, urllib.request, math, random, threading, queue, atexit
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -81,6 +82,106 @@ def _docker_sh(script: str, timeout: int = 30) -> subprocess.CompletedProcess:
         ["docker", "exec", "-e", f"DISPLAY={DISPLAY}", CONTAINER, "bash", "-lc", script],
         capture_output=True, text=True, timeout=timeout,
     )
+
+
+# --- Validation / safety helpers (fail-closed) ---
+
+_ALLOWED_BUTTONS = {"left": "1", "middle": "2", "right": "3", "double": "1"}
+_ALLOWED_SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
+_ALLOWED_STRATEGIES = {"auto", "text", "color", "template", "object", "mirage"}
+_ALLOWED_FAST_ACTIONS = {"click", "move", "double", "right"}
+_RUNS_DIR = Path(__file__).resolve().parent / ".kilo" / "runs"
+_RUNS_DIR.mkdir(parents=True, exist_ok=True)
+_RUN_LOG = _RUNS_DIR / f"actions-{time.strftime('%Y%m%d')}.jsonl"
+
+
+def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "status": "error", "error_code": code, "error": message, **extra}
+
+
+def _clamp_int(name: str, v: Any, lo: int, hi: int) -> int:
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        raise ValueError(f"{name} must be number")
+    i = int(v)
+    if i < lo or i > hi:
+        raise ValueError(f"{name} out of range {lo}..{hi}")
+    return i
+
+
+def _validate_xy(x: Any, y: Any) -> tuple[int, int]:
+    return _clamp_int("x", x, -10000, 20000), _clamp_int("y", y, -10000, 20000)
+
+
+def _validate_region(region: Any) -> list[int] | None:
+    if region is None:
+        return None
+    if not isinstance(region, list) or len(region) != 4 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in region):
+        raise ValueError("region must be [x1,y1,x2,y2]")
+    x1, y1, x2, y2 = [int(v) for v in region]
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("region must have x2>x1 and y2>y1")
+    if min(x1, y1) < -10000 or max(x2, y2) > 20000:
+        raise ValueError("region out of range")
+    return [x1, y1, x2, y2]
+
+
+def _redact(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            lk = k.lower()
+            if any(s in lk for s in ("password", "token", "secret", "key")) and isinstance(v, str):
+                out[k] = "<redacted>"
+            else:
+                out[k] = _redact(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact(v) for v in obj[:50]]
+    if isinstance(obj, str) and len(obj) > 500:
+        return obj[:500] + "...<truncated>"
+    return obj
+
+
+def _audit(tool: str, args: dict[str, Any], result: Any, t0: float) -> None:
+    try:
+        rec = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tool": tool,
+            "args": _redact(args),
+            "duration_ms": int((time.time() - t0) * 1000),
+            "ok": bool(result.get("ok", result.get("status") not in ("error", "needs_human"))) if isinstance(result, dict) else True,
+            "status": result.get("status") if isinstance(result, dict) else "ok",
+        }
+        if isinstance(result, dict):
+            for k in ("error", "error_code", "target", "confidence", "verified", "method", "reason"):
+                if k in result:
+                    rec[k] = _redact(result[k])
+        with _RUN_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _tool(name: str, args: dict[str, Any], fn):
+    t0 = time.time()
+    try:
+        r = fn()
+    except subprocess.TimeoutExpired as e:
+        r = _err("timeout", f"{name} timed out", timeout=getattr(e, "timeout", None))
+    except ValueError as e:
+        r = _err("invalid_input", str(e))
+    except Exception as e:
+        r = _err("internal_error", str(e)[:500])
+    _audit(name, args, r, t0)
+    if isinstance(r, dict):
+        r.setdefault("tool", name)
+        r.setdefault("duration_ms", int((time.time() - t0) * 1000))
+    return r
+
+
+def _xinput(*args: str, timeout: int = 10) -> subprocess.CompletedProcess:
+    # Deterministic fixed-argv input helper inside container (libxdo+XTEST, same DISPLAY, XSync).
+    return _docker(["/usr/local/bin/kde_xinput", *args], capture_output=True, timeout=timeout)
 
 
 def _ensure_vision_worker() -> subprocess.Popen[str]:
@@ -306,221 +407,331 @@ def desktop_mouse_position() -> dict[str, int]:
 
 
 
-@mcp.tool(description="Click desktop at x,y. button: left|right|middle|double. human=true moves pointer with visible human-like motion before click.")
-def desktop_click(x: int, y: int, button: str = "left", human: bool = False, duration: float = 0.45) -> str:
-    if not human:
-        if _try_api("POST", "/click", {"x": x, "y": y, "button": button}) is not None:
-            return f"clicked {x},{y} {button}"
-    else:
-        _human_move(x, y, duration=duration)
-    bmap = {"left": "1", "middle": "2", "right": "3", "double": "1"}
-    b = bmap.get(button, "1")
-    rep = "2" if button == "double" else "1"
-    _docker(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", rep, b])
-    return f"clicked {x},{y} {button}{' human' if human else ''}"
+@mcp.tool(description="Click desktop at x,y. button: left|right|middle|double. human=true moves pointer before click.")
+def desktop_click(x: int, y: int, button: str = "left", human: bool = False, duration: float = 0.45) -> Any:
+    args = {"x": x, "y": y, "button": button, "human": human, "duration": duration}
+    def run():
+        xi, yi = _validate_xy(x, y)
+        if button not in _ALLOWED_BUTTONS:
+            raise ValueError(f"button must be one of {sorted(_ALLOWED_BUTTONS)}")
+        dur = float(duration)
+        if dur < 0 or dur > 10:
+            raise ValueError("duration out of range 0..10")
+        if not human and _try_api("POST", "/click", {"x": xi, "y": yi, "button": button}) is not None:
+            return {"ok": True, "status": "ok", "action": "click", "x": xi, "y": yi, "button": button}
+        if human:
+            _human_move(xi, yi, duration=dur)
+        b = _ALLOWED_BUTTONS[button]
+        rep = "2" if button == "double" else "1"
+        try:
+            _xinput("click", str(xi), str(yi), b if rep == "1" else "1")
+            if rep == "2":
+                _xinput("click", str(xi), str(yi), "1")
+        except Exception:
+            _docker(["xdotool", "mousemove", str(xi), str(yi), "click", "--repeat", rep, b], timeout=15)
+        return {"ok": True, "status": "ok", "action": "click", "x": xi, "y": yi, "button": button, "human": bool(human)}
+    return _tool("desktop_click", args, run)
 
 
-@mcp.tool(description="Move mouse pointer to x,y. human=true uses visible curved human-like motion.")
-def desktop_move(x: int, y: int, human: bool = False, duration: float = 0.45) -> str:
-    if not human:
-        if _try_api("POST", "/move", {"x": x, "y": y}) is not None:
-            return f"moved {x},{y}"
-        _docker(["xdotool", "mousemove", str(x), str(y)])
-        return f"moved {x},{y}"
-    _human_move(x, y, duration=duration)
-    return f"moved {x},{y} human"
+@mcp.tool(description="Move mouse pointer to x,y. human=true uses visible human-like motion.")
+def desktop_move(x: int, y: int, human: bool = False, duration: float = 0.45) -> Any:
+    args = {"x": x, "y": y, "human": human, "duration": duration}
+    def run():
+        xi, yi = _validate_xy(x, y)
+        dur = float(duration)
+        if dur < 0 or dur > 10:
+            raise ValueError("duration out of range 0..10")
+        if not human and _try_api("POST", "/move", {"x": xi, "y": yi}) is not None:
+            return {"ok": True, "status": "ok", "action": "move", "x": xi, "y": yi}
+        if human:
+            _human_move(xi, yi, duration=dur)
+        else:
+            try:
+                _xinput("move", str(xi), str(yi))
+            except Exception:
+                _docker(["xdotool", "mousemove", str(xi), str(yi)], timeout=15)
+        return {"ok": True, "status": "ok", "action": "move", "x": xi, "y": yi, "human": bool(human)}
+    return _tool("desktop_move", args, run)
 
 
 @mcp.tool(description="Drag mouse from from_x,from_y to to_x,to_y. human=true moves with visible human-like motion.")
-def desktop_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left", human: bool = False, duration: float = 0.45) -> str:
-    body = {"from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y, "button": button}
-    if not human and _try_api("POST", "/drag", body) is not None:
-        return f"dragged {from_x},{from_y}->{to_x},{to_y}"
-    bmap = {"left": "1", "middle": "2", "right": "3"}
-    b = bmap.get(button, "1")
-    if human:
-        _human_move(from_x, from_y, duration=max(0.1, duration * 0.4))
-        _docker(["xdotool", "mousedown", b])
-        _human_move(to_x, to_y, duration=duration)
-        _docker(["xdotool", "mouseup", b])
-    else:
-        _docker(["xdotool", "mousemove", str(from_x), str(from_y), "mousedown", b, "mousemove", str(to_x), str(to_y), "mouseup", b])
-    return f"dragged {from_x},{from_y}->{to_x},{to_y}{' human' if human else ''}"
+def desktop_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left", human: bool = False, duration: float = 0.45) -> Any:
+    args = {"from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y, "button": button, "human": human, "duration": duration}
+    def run():
+        fx, fy = _validate_xy(from_x, from_y)
+        tx, ty = _validate_xy(to_x, to_y)
+        if button not in ("left", "middle", "right"):
+            raise ValueError("button must be left|middle|right")
+        dur = float(duration)
+        if dur < 0 or dur > 10:
+            raise ValueError("duration out of range 0..10")
+        body = {"from_x": fx, "from_y": fy, "to_x": tx, "to_y": ty, "button": button}
+        if not human and _try_api("POST", "/drag", body) is not None:
+            return {"ok": True, "status": "ok", "action": "drag", **body}
+        b = {"left": "1", "middle": "2", "right": "3"}[button]
+        if human:
+            _human_move(fx, fy, duration=max(0.1, dur * 0.4))
+            _docker(["xdotool", "mousedown", b], timeout=15)
+            _human_move(tx, ty, duration=dur)
+            _docker(["xdotool", "mouseup", b], timeout=15)
+        else:
+            try:
+                _xinput("move", str(fx), str(fy))
+                _xinput("mousedown", b)
+                _xinput("move", str(tx), str(ty))
+                _xinput("mouseup", b)
+            except Exception:
+                _docker(["xdotool", "mousemove", str(fx), str(fy), "mousedown", b, "mousemove", str(tx), str(ty), "mouseup", b], timeout=20)
+        return {"ok": True, "status": "ok", "action": "drag", **body, "human": bool(human)}
+    return _tool("desktop_drag", args, run)
 
 
 @mcp.tool(description="Scroll at desktop coordinates. direction: up|down|left|right, amount: 1-20.")
-def desktop_scroll(x: int, y: int, amount: int = 3, direction: str = "down") -> str:
-    if _try_api("POST", "/scroll", {"x": x, "y": y, "amount": amount, "direction": direction}) is not None:
-        return f"scrolled {direction} {amount}"
-    btn = {"up": "4", "down": "5", "left": "6", "right": "7"}.get(direction, "5")
-    _docker(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 20))), btn])
-    return f"scrolled {direction} {amount}"
+def desktop_scroll(x: int, y: int, amount: int = 3, direction: str = "down") -> Any:
+    args = {"x": x, "y": y, "amount": amount, "direction": direction}
+    def run():
+        xi, yi = _validate_xy(x, y)
+        if direction not in _ALLOWED_SCROLL:
+            raise ValueError("direction must be up|down|left|right")
+        amt = _clamp_int("amount", amount, 1, 20)
+        if _try_api("POST", "/scroll", {"x": xi, "y": yi, "amount": amt, "direction": direction}) is not None:
+            return {"ok": True, "status": "ok", "action": "scroll", "x": xi, "y": yi, "amount": amt, "direction": direction}
+        btn = _ALLOWED_SCROLL[direction]
+        try:
+            _xinput("move", str(xi), str(yi))
+            for _ in range(amt):
+                _xinput("click", str(xi), str(yi), btn)
+        except Exception:
+            _docker(["xdotool", "mousemove", str(xi), str(yi), "click", "--repeat", str(amt), btn], timeout=20)
+        return {"ok": True, "status": "ok", "action": "scroll", "x": xi, "y": yi, "amount": amt, "direction": direction}
+    return _tool("desktop_scroll", args, run)
 
 
 @mcp.tool(description="Type text into the focused desktop application.")
-def desktop_type(text: str) -> str:
-    if _try_api("POST", "/type", {"text": text}) is not None:
-        return "typed"
-    _docker(["xdotool", "type", "--clearmodifiers", "--delay", "30", "--", text])
-    return "typed"
+def desktop_type(text: str) -> Any:
+    args = {"text": text}
+    def run():
+        if not isinstance(text, str):
+            raise ValueError("text must be string")
+        if len(text) > 20000:
+            raise ValueError("text too long")
+        if _try_api("POST", "/type", {"text": text}) is not None:
+            return {"ok": True, "status": "ok", "action": "type", "chars": len(text)}
+        try:
+            _xinput("type", text, timeout=30)
+        except Exception:
+            _docker(["xdotool", "type", "--clearmodifiers", "--delay", "30", "--", text], timeout=30)
+        return {"ok": True, "status": "ok", "action": "type", "chars": len(text)}
+    return _tool("desktop_type", args, run)
 
 
 @mcp.tool(description="Press an X11 key/chord, e.g. Return, ctrl+l, alt+F4.")
-def desktop_key(key: str) -> str:
-    if _try_api("POST", "/key", {"key": key}) is not None:
-        return f"key {key}"
-    _docker(["xdotool", "key", "--clearmodifiers", "--", key])
-    return f"key {key}"
+def desktop_key(key: str) -> Any:
+    args = {"key": key}
+    def run():
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_+\-]+", key):
+            raise ValueError("key must match [A-Za-z0-9_+-]+")
+        if _try_api("POST", "/key", {"key": key}) is not None:
+            return {"ok": True, "status": "ok", "action": "key", "key": key}
+        try:
+            _xinput("key", key, timeout=15)
+        except Exception:
+            _docker(["xdotool", "key", "--clearmodifiers", "--", key], timeout=15)
+        return {"ok": True, "status": "ok", "action": "key", "key": key}
+    return _tool("desktop_key", args, run)
 
 
 @mcp.tool(description="Get active window id, name, pid, and geometry.")
 def desktop_active_window() -> dict[str, Any]:
-    res = _try_api("GET", "/window/active")
-    if res:
-        return res
-    wid = _docker(["xdotool", "getactivewindow"]).stdout.strip()
-    name = _docker(["xdotool", "getwindowname", wid]).stdout.rstrip("\n")
-    pid = _docker(["xdotool", "getwindowpid", wid]).stdout.strip()
-    geo = _docker(["xdotool", "getwindowgeometry", "--shell", wid]).stdout
-    g = {}
-    for line in geo.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            g[k] = int(v) if v.lstrip("-").isdigit() else v
-    return {"id": wid, "name": name, "pid": int(pid), "geometry": g}
+    args = {}
+    def run():
+        res = _try_api("GET", "/window/active")
+        if res:
+            return res
+        wid = _docker(["xdotool", "getactivewindow"], timeout=10).stdout.strip()
+        name = _docker(["xdotool", "getwindowname", wid], timeout=10).stdout.rstrip("\n")
+        pid = _docker(["xdotool", "getwindowpid", wid], timeout=10).stdout.strip()
+        geo = _docker(["xdotool", "getwindowgeometry", "--shell", wid], timeout=10).stdout
+        g = {}
+        for line in geo.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                g[k] = int(v) if v.lstrip("-").isdigit() else v
+        return {"ok": True, "status": "ok", "id": wid, "name": name, "pid": int(pid), "geometry": g}
+    return _tool("desktop_active_window", args, run)
 
 
 @mcp.tool(description="List visible desktop windows.")
-def desktop_windows() -> list[dict[str, Any]]:
-    res = _try_api("GET", "/windows")
-    if res and "windows" in res:
-        return res["windows"]
-    p = _docker_sh("xdotool search --onlyvisible --name '' 2>/dev/null | head -50")
-    wins = []
-    for wid in p.stdout.splitlines():
-        wid = wid.strip()
-        if not wid.isdigit():
-            continue
-        try:
-            name = _docker(["xdotool", "getwindowname", wid]).stdout.rstrip("\n")
-            pid = _docker(["xdotool", "getwindowpid", wid]).stdout.strip()
-            wins.append({"id": wid, "name": name, "pid": int(pid)})
-        except Exception:
-            pass
-    return wins
+def desktop_windows() -> Any:
+    args = {}
+    def run():
+        res = _try_api("GET", "/windows")
+        if res and "windows" in res:
+            return {"ok": True, "status": "ok", "windows": res["windows"]}
+        p = _docker_sh("xdotool search --onlyvisible --name '' 2>/dev/null | head -50", timeout=15)
+        wins = []
+        for wid in p.stdout.splitlines():
+            wid = wid.strip()
+            if not wid.isdigit():
+                continue
+            try:
+                name = _docker(["xdotool", "getwindowname", wid], timeout=5).stdout.rstrip("\n")
+                pid = _docker(["xdotool", "getwindowpid", wid], timeout=5).stdout.strip()
+                wins.append({"id": wid, "name": name, "pid": int(pid)})
+            except Exception:
+                pass
+        return {"ok": True, "status": "ok", "windows": wins}
+    return _tool("desktop_windows", args, run)
 
 
 @mcp.tool(description="Focus window by id or by name substring")
-def desktop_focus_window(window_id: str | None = None, name: str | None = None) -> dict[str, Any]:
-    body: dict[str, Any] = {}
-    if window_id:
-        body["id"] = window_id
-    if name:
-        body["name"] = name
-    if _try_api("POST", "/window/focus", body) is not None:
-        return {"status": "ok", **body}
-    if window_id:
-        _docker(["xdotool", "windowactivate", "--sync", str(window_id)])
-        return {"status": "ok", "id": window_id}
-    if name:
-        wid = None
-        for cmd in (["xdotool", "search", "--name", "--onlyvisible", name], ["xdotool", "search", "--name", name]):
-            r = subprocess.run(["docker", "exec", "-e", "DISPLAY=:1", CONTAINER, *cmd], capture_output=True, text=True, encoding="utf-8", errors="replace")
-            found = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-            if r.returncode == 0 and found:
-                wid = found[-1]
-                break
-        if not wid:
-            needle = name.lower()
-            for w in desktop_windows():
-                if needle in str(w.get("name", "")).lower():
-                    wid = str(w.get("id"))
+def desktop_focus_window(window_id: str | None = None, name: str | None = None) -> Any:
+    args = {"window_id": window_id, "name": name}
+    def run():
+        body: dict[str, Any] = {}
+        if window_id: body["id"] = window_id
+        if name: body["name"] = name
+        if _try_api("POST", "/window/focus", body) is not None:
+            return {"ok": True, "status": "ok", **body}
+        if window_id:
+            wid = str(window_id).strip()
+            if not wid.isdigit():
+                raise ValueError("window_id must be numeric")
+            try:
+                _xinput("focus", wid, timeout=10)
+            except Exception:
+                _docker(["xdotool", "windowactivate", "--sync", wid], timeout=10)
+            return {"ok": True, "status": "ok", "id": wid}
+        if name:
+            needle = str(name).strip()
+            if not needle:
+                raise ValueError("name required")
+            wid = None
+            for cmd in (["xdotool", "search", "--name", "--onlyvisible", needle], ["xdotool", "search", "--name", needle]):
+                r = subprocess.run(["docker", "exec", "-e", f"DISPLAY={DISPLAY}", CONTAINER, *cmd], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+                found = [ln.strip() for ln in r.stdout.splitlines() if ln.strip().isdigit()]
+                if r.returncode == 0 and found:
+                    wid = found[-1]
                     break
-        if not wid:
-            return {"status": "error", "error": f"window not found: {name}"}
-        _docker(["xdotool", "windowactivate", "--sync", str(wid)])
-        return {"status": "ok", "id": wid, "name": name}
-    return {"status": "error", "error": "window_id or name required"}
+            if not wid:
+                wr = desktop_windows()
+                for w in (wr.get("windows") or []):
+                    if needle.lower() in str(w.get("name", "")).lower():
+                        wid = str(w.get("id"))
+                        break
+            if not wid:
+                return {"ok": False, "status": "error", "error_code": "not_found", "error": f"window not found: {needle}"}
+            try:
+                _xinput("focus", wid, timeout=10)
+            except Exception:
+                _docker(["xdotool", "windowactivate", "--sync", wid], timeout=10)
+            return {"ok": True, "status": "ok", "id": wid, "name": needle}
+        raise ValueError("window_id or name required")
+    return _tool("desktop_focus_window", args, run)
 
 
-@mcp.tool(description="Launch a command/app in the desktop session (non-blocking).")
-def desktop_launch(command: str) -> dict[str, Any]:
-    if _try_api("POST", "/launch", {"command": command}) is not None:
-        return {"status": "launched", "command": command}
-    script = f"nohup bash -lc {json.dumps(command)} >/tmp/kde-launch.log 2>&1 & echo $!"
-    p = _docker_sh(script)
-    return {"status": "launched", "command": command, "pid": p.stdout.strip()}
+@mcp.tool(description="Launch a command/app in the desktop session (non-blocking). Idempotent for known desktop apps by window name.")
+def desktop_launch(command: str, window_name: str | None = None) -> Any:
+    args = {"command": command, "window_name": window_name}
+    def run():
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command required")
+        if len(command) > 4000:
+            raise ValueError("command too long")
+        needle = (window_name or "").strip().lower()
+        if needle:
+            wr = desktop_windows()
+            wins = wr.get("windows", []) if isinstance(wr, dict) else wr
+            for w in wins:
+                if isinstance(w, dict) and needle in str(w.get("name", "")).lower():
+                    try:
+                        desktop_focus_window(window_id=str(w.get("id")))
+                    except Exception:
+                        pass
+                    return {"ok": True, "status": "already_running", "command": command, "window": w, "verified": True}
+        if _try_api("POST", "/launch", {"command": command}) is not None:
+            return {"ok": True, "status": "launched", "command": command}
+        script = f"nohup bash -lc {json.dumps(command)} >/tmp/kde-launch.log 2>&1 & echo $!"
+        p = _docker_sh(script, timeout=15)
+        return {"ok": True, "status": "launched", "command": command, "pid": p.stdout.strip()}
+    return _tool("desktop_launch", args, run)
 
 
 @mcp.tool(description="Wait for N seconds (max 30). Useful between UI actions.")
-def desktop_wait(seconds: float = 1.0) -> str:
-    s = max(0.0, min(float(seconds), 30.0))
-    time.sleep(s)
-    return f"waited {s}s"
+def desktop_wait(seconds: float = 1.0) -> Any:
+    args = {"seconds": seconds}
+    def run():
+        s = float(seconds)
+        if s < 0 or s > 30:
+            raise ValueError("seconds out of range 0..30")
+        time.sleep(s)
+        return {"ok": True, "status": "ok", "waited": s}
+    return _tool("desktop_wait", args, run)
 
 
 @mcp.tool(description="Get clipboard text content.")
-def desktop_clipboard_get() -> dict[str, Any]:
-    res = _try_api("GET", "/clipboard")
-    if res:
-        return res
-    p = _docker_sh("xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null || true")
-    return {"text": p.stdout[-100000:]}
+def desktop_clipboard_get() -> Any:
+    args = {}
+    def run():
+        res = _try_api("GET", "/clipboard")
+        if res:
+            return {"ok": True, "status": "ok", **res}
+        p = _docker_sh("xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null || true", timeout=10)
+        return {"ok": True, "status": "ok", "text": p.stdout[-100000:]}
+    return _tool("desktop_clipboard_get", args, run)
 
 
 @mcp.tool(description="Set clipboard text content.")
-def desktop_clipboard_set(text: str) -> str:
-    if _try_api("POST", "/clipboard", {"text": text}) is not None:
-        return "clipboard set"
-    # avoid shell quoting issues by piping through docker exec stdin
-    proc = subprocess.run(
-        ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", CONTAINER, "bash", "-lc", "xclip -selection clipboard"],
-        input=text, text=True, capture_output=True,
-    )
-    if proc.returncode != 0:
+def desktop_clipboard_set(text: str) -> Any:
+    args = {"text_len": len(text) if isinstance(text, str) else None}
+    def run():
+        if not isinstance(text, str) or len(text) > 200000:
+            raise ValueError("text must be string <=200000 chars")
+        if _try_api("POST", "/clipboard", {"text": text}) is not None:
+            return {"ok": True, "status": "ok"}
         proc = subprocess.run(
-            ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", CONTAINER, "bash", "-lc", "xsel --clipboard --input"],
-            input=text, text=True, capture_output=True,
+            ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", CONTAINER, "bash", "-lc", "xclip -selection clipboard"],
+            input=text, text=True, capture_output=True, timeout=15,
         )
-    return "clipboard set"
+        if proc.returncode != 0:
+            subprocess.run(
+                ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", CONTAINER, "bash", "-lc", "xsel --clipboard --input"],
+                input=text, text=True, capture_output=True, check=True, timeout=15,
+            )
+        return {"ok": True, "status": "ok"}
+    return _tool("desktop_clipboard_set", args, run)
 
+
+
+@mcp.tool(description="Check persistent vision worker health (ping, python, worker pid/state). Fast, no model inference.")
+def desktop_vision_health() -> Any:
+    args = {}
+    def run():
+        t0 = time.time()
+        r = _vision_worker_call({"cmd": "ping"}, timeout=30)
+        r["wall_ms"] = int((time.time() - t0) * 1000)
+        r["container_python"] = _CONTAINER_PYTHON_RESOLVED or _resolve_container_python()
+        r["worker_path"] = WORKER_PATH
+        return r
+    return _tool("desktop_vision_health", args, run)
 
 
 @mcp.tool(description="Fast OCR text detection from screenshot using RapidOCR. Optionally filter by query substring. Uses persistent in-container worker for speed.")
-def desktop_detect_text(query: str | None = None, max_items: int = 40, region: list[int] | None = None) -> dict[str, Any]:
-    res = _vision_worker_call({"cmd": "detect_text", "query": query, "max_items": max_items, "region": region}, timeout=60)
-    if res.get("ok"):
-        return res
-    # fallback: legacy host/container one-shot path
-    png = _screenshot_png()
-    try:
-        items = _detect_text_boxes(png, query=query, max_items=max(1, min(max_items, 100)))
-        return {"count": len(items), "query": query, "items": items, "fallback": "host"}
-    except Exception:
-        b64 = base64.b64encode(png).decode()
-        q = (query or "").lower().strip()
-        lim = max(1, min(max_items, 100))
-        script = (
-            "import base64,json,io\n"
-            "from PIL import Image\nimport numpy as np\n"
-            "from rapidocr_onnxruntime import RapidOCR\n"
-            f"img=np.array(Image.open(io.BytesIO(base64.b64decode('{b64}'))).convert('RGB'))\n"
-            "ocr=RapidOCR(); res,_=ocr(img); items=[]\n"
-            f"q={q!r}; lim={lim}\n"
-            "for line in (res or []):\n"
-            "    box,text,score=line[0],str(line[1]),float(line[2])\n"
-            "    if q and q not in text.lower(): continue\n"
-            "    xs=[int(p[0]) for p in box]; ys=[int(p[1]) for p in box]\n"
-            "    x1,x2,y1,y2=min(xs),max(xs),min(ys),max(ys)\n"
-            "    items.append({'text':text,'score':score,'x1':x1,'y1':y1,'x2':x2,'y2':y2,'cx':(x1+x2)//2,'cy':(y1+y2)//2})\n"
-            "    if len(items)>=lim: break\n"
-            "print(json.dumps({'count':len(items),'query':q or None,'items':items}))\n"
-        )
-        out = _container_venv_python(script, timeout=60)
-        if out.get("result"):
-            out["result"]["fallback"] = "container"
-            return out["result"]
-        return {"count": 0, "query": query, "items": [], "error": out.get("stderr", "")[-500:], "worker_error": res.get("error")}
+def desktop_detect_text(query: str | None = None, max_items: int = 40, region: list[int] | None = None) -> Any:
+    args = {"query": query, "max_items": max_items, "region": region}
+    def run():
+        reg = _validate_region(region)
+        lim = _clamp_int("max_items", max_items, 1, 100)
+        res = _vision_worker_call({"cmd": "detect_text", "query": query, "max_items": lim, "region": reg}, timeout=60)
+        if res.get("ok"):
+            return res
+        png = _screenshot_png()
+        try:
+            items = _detect_text_boxes(png, query=query, max_items=lim)
+            return {"ok": True, "count": len(items), "query": query, "items": items, "fallback": "host"}
+        except Exception:
+            return {"ok": False, "status": "error", "error_code": "ocr_failed", "error": str(res.get("error", "detect_text failed"))[:300], **res}
+    return _tool("desktop_detect_text", args, run)
 
 
 
@@ -535,9 +746,17 @@ def _get_laya():
 
 
 @mcp.tool(description="Detect objects with Mirage (persistent worker). Returns objects with score >= min_score. Use for semantic visual targets like dog/car.")
-def desktop_detect_objects(query: str | None = None, min_score: float = 0.5, max_objects: int = 20, region: list[int] | None = None) -> dict[str, Any]:
-    # First Mirage run can download/load weights; allow generous timeout.
-    return _vision_worker_call({"cmd": "detect_objects", "query": query, "min_score": min_score, "max_objects": max_objects, "region": region}, timeout=180)
+def desktop_detect_objects(query: str | None = None, min_score: float = 0.5, max_objects: int = 20, region: list[int] | None = None) -> Any:
+    args = {"query": query, "min_score": min_score, "max_objects": max_objects, "region": region}
+    def run():
+        reg = _validate_region(region)
+        ms = float(min_score)
+        if not (0.0 <= ms <= 1.0):
+            raise ValueError("min_score out of range 0..1")
+        lim = _clamp_int("max_objects", max_objects, 1, 50)
+        r = _vision_worker_call({"cmd": "detect_objects", "query": query, "min_score": ms, "max_objects": lim, "region": reg}, timeout=180)
+        return r
+    return _tool("desktop_detect_objects", args, run)
 
 
 @mcp.tool(description="Decide which observed candidate matches a goal using Laya (typed choice). Candidates: list of {id,label,cx,cy,...}. Returns selected candidate + confidence. Lazy-loads model.")
@@ -615,49 +834,104 @@ def desktop_fast_action(
     human: bool = False,
     duration: float = 0.45,
     min_score: float = 0.5,
-) -> dict[str, Any]:
+) -> Any:
     """Run in-container persistent vision worker for fast deterministic targeting, then act via xdotool."""
-    act = action if action in ("click", "move", "double", "right") else "click"
-    # object/mirage strategy: semantic visual target
-    if strategy in ("object", "mirage"):
-        det = _vision_worker_call({"cmd": "detect_objects", "query": text, "min_score": min_score, "max_objects": 20, "region": region}, timeout=120)
-        candidates = det.get("items") or []
+    args = {"action": action, "text": text, "template_path": template_path, "color": color, "region": region, "strategy": strategy, "threshold": threshold, "button": button, "human": human, "duration": duration, "min_score": min_score}
+    def run():
+        act = action if action in _ALLOWED_FAST_ACTIONS else None
+        if act is None:
+            raise ValueError(f"action must be one of {sorted(_ALLOWED_FAST_ACTIONS)}")
+        if strategy not in _ALLOWED_STRATEGIES:
+            raise ValueError(f"strategy must be one of {sorted(_ALLOWED_STRATEGIES)}")
+        if button not in ("left", "right", "middle"):
+            raise ValueError("button must be left|right|middle")
+        if not (0.0 <= float(threshold) <= 1.0):
+            raise ValueError("threshold out of range 0..1")
+        if not (0.0 <= float(min_score) <= 1.0):
+            raise ValueError("min_score out of range 0..1")
+        reg = _validate_region(region)
+        # object/mirage strategy: semantic visual target
+        if strategy in ("object", "mirage"):
+            det = _vision_worker_call({"cmd": "detect_objects", "query": text, "min_score": float(min_score), "max_objects": 20, "region": reg}, timeout=180)
+            candidates = det.get("items") or []
+            if not candidates:
+                return {"ok": False, "status": "no_target", "reason": "no target", **det}
+            res = {"ok": True, "method": "mirage", "candidates": candidates, "ms": det.get("ms"), "resolution": det.get("resolution")}
+        else:
+            req = {
+                "cmd": "fast_action", "text": text, "template_path": template_path, "color": color,
+                "region": reg, "strategy": strategy, "threshold": float(threshold),
+            }
+            res = _vision_worker_call(req, timeout=max(15, 60))
+            if (not res.get("ok") or not (res.get("candidates") or [])) and strategy == "auto" and text:
+                det = _vision_worker_call({"cmd": "detect_objects", "query": text, "min_score": float(min_score), "max_objects": 20, "region": reg}, timeout=180)
+                if det.get("ok") and det.get("items"):
+                    res = {"ok": True, "method": "mirage", "candidates": det.get("items"), "ms": det.get("ms"), "resolution": det.get("resolution")}
+        if not res.get("ok"):
+            return {"ok": False, "status": "no_target", "reason": "no target", **res}
+        candidates = res.get("candidates") or []
         if not candidates:
-            return {"ok": False, "reason": "no target", **det}
-        target = candidates[0]
-        res = {"ok": True, "method": "mirage", "candidates": candidates, "ms": det.get("ms"), "resolution": det.get("resolution")}
-    else:
-        req = {
-            "cmd": "fast_action", "text": text, "template_path": template_path, "color": color,
-            "region": region, "strategy": strategy, "threshold": threshold,
-        }
-        res = _vision_worker_call(req, timeout=max(15, 60))
-        if (not res.get("ok") or not (res.get("candidates") or [])) and strategy == "auto" and text:
-            det = _vision_worker_call({"cmd": "detect_objects", "query": text, "min_score": min_score, "max_objects": 20, "region": region}, timeout=120)
-            if det.get("ok") and det.get("items"):
-                res = {"ok": True, "method": "mirage", "candidates": det.get("items"), "ms": det.get("ms"), "resolution": det.get("resolution")}
-    if not res.get("ok"):
-        return {"ok": False, "reason": "no target", **res}
-    candidates = res.get("candidates") or []
-    if not candidates:
-        return {"ok": False, "reason": "no target", **res}
-    target = candidates[0]
-    x, y = int(target["cx"]), int(target["cy"])
-    did = action
-    if action == "move":
-        if human: _human_move(x, y, duration=duration)
-        else: _docker(["xdotool", "mousemove", str(x), str(y)])
-    elif action == "double":
-        if human: _human_move(x, y, duration=duration)
-        _docker(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "2", "1"])
-    elif action == "right":
-        if human: _human_move(x, y, duration=duration)
-        _docker(["xdotool", "mousemove", str(x), str(y), "click", "3"])
-    else:
-        if human: _human_move(x, y, duration=duration)
-        _docker(["xdotool", "mousemove", str(x), str(y), "click", "1"])
-        did = "click"
-    return {"ok": True, "action": did, "x": x, "y": y, "target": target, "method": res.get("method"), "ms": res.get("ms"), "resolution": res.get("resolution"), "human": human}
+            return {"ok": False, "status": "no_target", "reason": "no target", **res}
+        top = candidates[0]
+        top_score = float(top.get("score", 0) or 0)
+        second_score = float(candidates[1].get("score", 0) or 0) if len(candidates) > 1 else 0.0
+        ambiguous = len(candidates) > 1 and (top_score - second_score) < 0.15
+        low_conf = top_score < max(0.5, float(min_score))
+        if act != "move" and (ambiguous or low_conf):
+            return {"ok": False, "status": "needs_human", "reason": "ambiguous or low-confidence target", "target": top, "confidence": top_score, "ambiguous": ambiguous, "candidates": candidates[:5], "method": res.get("method"), "ms": res.get("ms"), "resolution": res.get("resolution")}
+        x, y = int(top["cx"]), int(top["cy"])
+        did = act
+        if act == "move":
+            if human: _human_move(x, y, duration=float(duration))
+            else:
+                try: _xinput("move", str(x), str(y))
+                except Exception: _docker(["xdotool", "mousemove", str(x), str(y)], timeout=15)
+        elif act == "double":
+            if human: _human_move(x, y, duration=float(duration))
+            try:
+                _xinput("click", str(x), str(y), "1"); _xinput("click", str(x), str(y), "1")
+            except Exception:
+                _docker(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", "2", "1"], timeout=15)
+        elif act == "right":
+            if human: _human_move(x, y, duration=float(duration))
+            try: _xinput("click", str(x), str(y), "3")
+            except Exception: _docker(["xdotool", "mousemove", str(x), str(y), "click", "3"], timeout=15)
+        else:
+            if human: _human_move(x, y, duration=float(duration))
+            b = {"left": "1", "right": "3", "middle": "2"}[button]
+            try: _xinput("click", str(x), str(y), b)
+            except Exception: _docker(["xdotool", "mousemove", str(x), str(y), "click", "1"], timeout=15)
+            did = "click"
+        verified = True
+        verify_detail = {}
+        try:
+            pos = desktop_mouse_position()
+            dx, dy = abs(int(pos.get("x", 0)) - x), abs(int(pos.get("y", 0)) - y)
+            verified = dx <= 15 and dy <= 15
+            verify_detail = {"mouse": pos, "dx": dx, "dy": dy}
+        except Exception as e:
+            verified = False
+            verify_detail = {"error": str(e)[:200]}
+        return {"ok": bool(verified), "status": "ok" if verified else "verify_failed", "action": did, "x": x, "y": y, "target": top, "confidence": top_score, "ambiguous": ambiguous, "method": res.get("method"), "ms": res.get("ms"), "resolution": res.get("resolution"), "human": bool(human), "verified": verified, "verify": verify_detail}
+    return _tool("desktop_fast_action", args, run)
+
+
+@mcp.tool(description="Run recent action audit log entries from .kilo/runs.")
+def desktop_run_log(limit: int = 50) -> Any:
+    args = {"limit": limit}
+    def run():
+        lim = _clamp_int("limit", limit, 1, 500)
+        if not _RUN_LOG.exists():
+            return {"ok": True, "status": "ok", "entries": [], "path": str(_RUN_LOG)}
+        lines = _RUN_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-lim:]
+        entries = []
+        for ln in lines:
+            try:
+                entries.append(json.loads(ln))
+            except Exception:
+                pass
+        return {"ok": True, "status": "ok", "count": len(entries), "entries": entries, "path": str(_RUN_LOG)}
+    return _tool("desktop_run_log", args, run)
 
 
 # --- Workflow recording/replay (deterministic, auto-exec when matched) ---
