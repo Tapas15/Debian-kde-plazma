@@ -84,7 +84,39 @@ def _docker_sh(script: str, timeout: int = 30) -> subprocess.CompletedProcess:
     )
 
 
-# --- Validation / safety helpers (fail-closed) ---
+# --- Scoped file tools (container paths only) ---
+_ALLOWED_ROOTS = ["/config", "/home/abc", "/tmp"]
+_ALLOWED_ROOTS_REAL: list[str] | None = None
+
+
+def _allowed_roots() -> list[str]:
+    global _ALLOWED_ROOTS_REAL
+    if _ALLOWED_ROOTS_REAL is not None:
+        return _ALLOWED_ROOTS_REAL
+    roots = []
+    for r in _ALLOWED_ROOTS:
+        try:
+            out = _docker(["bash", "-lc", f"realpath -m {json.dumps(r)} 2>/dev/null || echo {json.dumps(r)}"], timeout=10).stdout.strip()
+            roots.append(out.splitlines()[-1].strip() if out else r)
+        except Exception:
+            roots.append(r)
+    _ALLOWED_ROOTS_REAL = roots
+    return roots
+
+
+def _resolve_allowed_path(path: str) -> str:
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("path required")
+    if "\x00" in path:
+        raise ValueError("invalid path")
+    out = _docker(["bash", "-lc", f"realpath -m {json.dumps(path)}"], timeout=10).stdout.strip()
+    rp = out.splitlines()[-1].strip() if out else ""
+    if not rp:
+        raise ValueError("could not resolve path")
+    roots = _allowed_roots()
+    if not any(rp == root or rp.startswith(root.rstrip("/") + "/") for root in roots):
+        raise ValueError(f"path not allowed (must be under {roots})")
+    return rp
 
 _ALLOWED_BUTTONS = {"left": "1", "middle": "2", "right": "3", "double": "1"}
 _ALLOWED_SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
@@ -923,6 +955,59 @@ def desktop_fast_action(
             verify_detail = {"error": str(e)[:200]}
         return {"ok": bool(verified), "status": "ok" if verified else "verify_failed", "action": did, "x": x, "y": y, "target": top, "confidence": top_score, "ambiguous": ambiguous, "method": res.get("method"), "ms": res.get("ms"), "resolution": res.get("resolution"), "human": bool(human), "verified": verified, "verify": verify_detail}
     return _tool("desktop_fast_action", args, run)
+
+
+@mcp.tool(description="List files under allowed roots (/config, /home/abc, /tmp) in the desktop container.")
+def desktop_list_files(path: str = "/config", limit: int = 200) -> Any:
+    args = {"path": path, "limit": limit}
+    def run():
+        rp = _resolve_allowed_path(path)
+        lim = _clamp_int("limit", limit, 1, 2000)
+        p = _docker_sh(f"find {json.dumps(rp)} -mindepth 1 -maxdepth 2 -printf '%y %p\\n' 2>&1 | head -n {lim}", timeout=20)
+        items = []
+        for line in (p.stdout or "").splitlines()[:lim]:
+            if not line.strip():
+                continue
+            kind, _, fp = line.partition(" ")
+            items.append({"type": "dir" if kind == "d" else "file", "path": fp})
+        return {"ok": True, "status": "ok", "path": rp, "items": items}
+    return _tool("desktop_list_files", args, run)
+
+
+@mcp.tool(description="Read a text file from allowed roots in the desktop container. Max 1MB.")
+def desktop_read_file_text(path: str, max_bytes: int = 200000) -> Any:
+    args = {"path": path, "max_bytes": max_bytes}
+    def run():
+        rp = _resolve_allowed_path(path)
+        mb = _clamp_int("max_bytes", max_bytes, 1, 1000000)
+        p = _docker_sh(f"test -f {json.dumps(rp)} && head -c {mb} {json.dumps(rp)}", timeout=20)
+        if p.returncode != 0:
+            raise ValueError("file not found or not readable")
+        return {"ok": True, "status": "ok", "path": rp, "content": p.stdout}
+    return _tool("desktop_read_file_text", args, run)
+
+
+@mcp.tool(description="Write a text file under allowed roots in the desktop container (temp-then-move).")
+def desktop_write_file_text(path: str, content: str, append: bool = False) -> Any:
+    args = {"path": path, "content_len": len(content) if isinstance(content, str) else None, "append": append}
+    def run():
+        if not isinstance(content, str):
+            raise ValueError("content must be string")
+        if len(content) > 1000000:
+            raise ValueError("content too large")
+        rp = _resolve_allowed_path(path)
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        op = ">>" if append else ">"
+        script = (
+            f"tmp=$(mktemp /tmp/kde_write.XXXXXX); "
+            f"python3 -c \"import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode(sys.argv[2]))\" \"$tmp\" {json.dumps(encoded)} && "
+            f"mkdir -p $(dirname {json.dumps(rp)}) && cat \"$tmp\" {op} {json.dumps(rp)} && rm -f \"$tmp\""
+        )
+        p = _docker_sh(script, timeout=30)
+        if p.returncode != 0:
+            raise RuntimeError((p.stderr or p.stdout or "write failed")[-400:])
+        return {"ok": True, "status": "ok", "path": rp, "bytes": len(content)}
+    return _tool("desktop_write_file_text", args, run)
 
 
 @mcp.tool(description="Run recent action audit log entries from .kilo/runs.")

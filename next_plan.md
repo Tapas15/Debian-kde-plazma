@@ -17,15 +17,15 @@ Stabilize Mirage MCP object detection as a bounded fallback in the deterministic
 
 ### Sandbar
 - [x] **Fixed X11 input primitive**: `kde_xinput` (libxdo+XTEST, `XSync`, key/button validation, focus guard arg) built/rebuilt in container; core input tools use it with xdotool fallback.
-- [x] **Hard per-action deadlines**: core MCP tools + workflow tools wrapped via `_tool` with timeout capture, typed error codes (`timeout/invalid_input/internal_error`), and docker/worker timeouts.
-- [x] **Strict fail-closed validation**: coords/region/button/key/scroll/strategy/threshold/score/limits validated; workflow command/steps/tool allowlist verified; invalid calls return typed errors.
+- [x] **Hard per-action deadlines**: core MCP + workflow + file tools wrapped via `_tool` with timeout capture, typed error codes (`timeout/invalid_input/internal_error`).
+- [x] **Strict fail-closed validation**: coords/region/button/key/scroll/strategy/threshold/score/limits/path roots/lengths validated; invalid calls return typed errors.
 - [~] **Pinned reproducible runtime**: Dockerfile updated for `/opt/kde-venv` deps/cache env; running container not rebuilt.
 
 ### Bytebot
-- [x] **Idempotent app launch/focus**: `desktop_launch` checks window_name, focuses existing window, returns `already_running`; re-test passed.
-- [x] **Typed action schema/dispatcher**: core and workflow tools normalized via `_tool`; workflow results include ok/status and tool allowlist checks.
-- [ ] **Scoped file ops**: read/write/list under allowed roots only; realpath normalize; temp-write then move; explicit success/error.
-- [x] **Action correlation/audit record**: `.kilo/runs/actions-YYYYMMDD.jsonl` via `_audit/_tool`; `desktop_run_log` added; workflow tools now audited.
+- [x] **Idempotent app launch/focus**: `desktop_launch` checks window_name, focuses existing window, returns `already_running`.
+- [x] **Typed action schema/dispatcher**: core, workflow, and file tools normalized via `_tool`; allowlist/status/error codes enforced.
+- [x] **Scoped file ops**: `desktop_list_files/read_file_text/write_file_text` limited to `/config,/home/abc,/tmp`; realpath guard, size limits, audited.
+- [x] **Action correlation/audit record**: `.kilo/runs/actions-YYYYMMDD.jsonl` via `_audit/_tool`; `desktop_run_log` added.
 
 
 
