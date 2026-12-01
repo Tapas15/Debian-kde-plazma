@@ -18,13 +18,13 @@ Use docker-exec control through MCP:
 python kde_mcp_server.py
 ```
 
-MCP tools: `desktop_info`, `desktop_screenshot`, `desktop_observe`, `desktop_mouse_position`, `desktop_move`, `desktop_click`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_key`, `desktop_active_window`, `desktop_windows`, `desktop_focus_window`, `desktop_launch`, `desktop_wait`, `desktop_clipboard_get`, `desktop_clipboard_set`, `desktop_detect_text`, `desktop_detect_objects`, `desktop_fast_action`, `desktop_decide`, `desktop_pyautogui`, `desktop_bash`, `desktop_sequence`, `desktop_workflow_list`, `desktop_workflow_run`, `desktop_workflow_delete`, `desktop_do`.
+MCP tools: `desktop_info`, `desktop_screenshot`, `desktop_observe`, `desktop_mouse_position`, `desktop_move`, `desktop_click`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_key`, `desktop_active_window`, `desktop_windows`, `desktop_focus_window`, `desktop_launch`, `desktop_wait`, `desktop_clipboard_get`, `desktop_clipboard_set`, `desktop_detect_text`, `desktop_detect_objects`, `desktop_fast_action`, `desktop_decide`, `desktop_bash`, `desktop_sequence`, `desktop_workflow_list`, `desktop_workflow_run`, `desktop_workflow_delete`, `desktop_do`.
 
 Quick detection/action: `desktop_fast_action` does fast deterministic capture+decision+action. Strategies: `template`/`color`/`text` (RapidOCR) and `object`/`mirage` (Cactus Mirage object detection). `desktop_detect_text` uses persistent RapidOCR worker. `desktop_detect_objects` uses persistent Mirage worker and returns objects with `score >= min_score`. Use OCR for UI text; use Mirage only as fallback for semantic visual targets (dog/car/etc), with verify-before-click.
 
 ## Speed improvements (implemented)
 
-- **Persistent vision worker** (`kde_vision_worker.py`): runs inside `debian-kde` via `/opt/openadapt-venv/bin/python`, keeps RapidOCR and Mirage loaded. `desktop_detect_text`, `desktop_detect_objects`, and `desktop_fast_action` use it through `_vision_worker_call`.
+- **Persistent vision worker** (`kde_vision_worker.py`): runs inside `debian-kde` via resolved container Python (`KDE_CONTAINER_PYTHON`, default `/opt/kde-venv/bin/python`), keeps RapidOCR and Mirage loaded. `desktop_detect_text`, `desktop_detect_objects`, and `desktop_fast_action` use it through `_vision_worker_call`.
 - **ROI-first**: pass `region=[x1,y1,x2,y2]` to `desktop_detect_text`/`desktop_detect_objects`/`desktop_fast_action` to scan only a small area.
 - **Hot path**: capture+detect happens in-container; only target JSON returns. Use template/color/known coords for fastest deterministic clicks; OCR worker for text; Mirage worker only for semantic/ambiguous visual targets.
 - **Cache**: worker sets `HF_HOME=/config/.cache/huggingface`, `XDG_CACHE_HOME=/config/.cache`.

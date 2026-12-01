@@ -16,13 +16,57 @@ CONTAINER = os.environ.get("KDE_CONTAINER", "debian-kde")
 DISPLAY = os.environ.get("KDE_DISPLAY", ":1")
 API_URL = os.environ.get("KDE_CONTROL_URL")
 API_TOKEN = os.environ.get("KDE_CONTROL_TOKEN") or os.environ.get("SANDBAR_TOKEN")
+CONTAINER_PYTHON = os.environ.get("KDE_CONTAINER_PYTHON")
+CONTAINER_PYTHONPATH = os.environ.get("KDE_CONTAINER_PYTHONPATH", "")
 WORKER_PATH = "/tmp/kde_vision_worker.py"
 WORKER_LOCAL = os.path.join(os.path.dirname(__file__), "kde_vision_worker.py")
 
+_CONTAINER_PYTHON_RESOLVED: str | None = None
+_CONTAINER_PYTHON_LOCK = threading.Lock()
+
+
+def _resolve_container_python() -> str:
+    global _CONTAINER_PYTHON_RESOLVED
+    with _CONTAINER_PYTHON_LOCK:
+        if _CONTAINER_PYTHON_RESOLVED:
+            return _CONTAINER_PYTHON_RESOLVED
+        candidates = []
+        if CONTAINER_PYTHON:
+            candidates.append(CONTAINER_PYTHON)
+        candidates.extend([
+            "/opt/kde-venv/bin/python",
+            "/opt/openadapt-venv/bin/python",
+            "/lsiopy/bin/python3",
+            "/usr/bin/python3",
+            "python3",
+        ])
+        for cand in candidates:
+            try:
+                r = subprocess.run(
+                    ["docker", "exec", CONTAINER, "bash", "-lc", f"test -x {json.dumps(cand)} || command -v {json.dumps(cand)} >/dev/null 2>&1"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if r.returncode == 0:
+                    _CONTAINER_PYTHON_RESOLVED = cand
+                    return cand
+            except Exception:
+                pass
+        _CONTAINER_PYTHON_RESOLVED = "python3"
+        return _CONTAINER_PYTHON_RESOLVED
+
+
+def _container_python_env() -> list[str]:
+    env_args = ["-e", f"DISPLAY={DISPLAY}", "-e", "XAUTHORITY=/config/.Xauthority",
+                "-e", "HF_HOME=/config/.cache/huggingface", "-e", "XDG_CACHE_HOME=/config/.cache"]
+    if CONTAINER_PYTHONPATH:
+        env_args += ["-e", f"PYTHONPATH={CONTAINER_PYTHONPATH}"]
+    return env_args
+
 mcp = FastMCP("kde-desktop")
 
-_VISION_WORKER = None
-_VISION_LOCK = threading.Lock()
+_VISION_WORKER: subprocess.Popen[str] | None = None
+_VISION_LOCK = threading.RLock()
+
 
 
 def _docker(cmd: list[str], capture: bool = True, timeout: int = 30) -> subprocess.CompletedProcess:
@@ -39,25 +83,33 @@ def _docker_sh(script: str, timeout: int = 30) -> subprocess.CompletedProcess:
     )
 
 
-def _ensure_vision_worker() -> subprocess.Popen:
+def _ensure_vision_worker() -> subprocess.Popen[str]:
     global _VISION_WORKER
     with _VISION_LOCK:
         if _VISION_WORKER and _VISION_WORKER.poll() is None:
             return _VISION_WORKER
         # copy worker script into container
         subprocess.run(["docker", "cp", WORKER_LOCAL, f"{CONTAINER}:{WORKER_PATH}"], check=True, capture_output=True, text=True)
-        cmd = ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", "-e", "XAUTHORITY=/config/.Xauthority",
-               CONTAINER, "/opt/openadapt-venv/bin/python", "-u", WORKER_PATH]
+        cmd = ["docker", "exec", "-i", *_container_python_env(),
+               CONTAINER, _resolve_container_python(), "-u", WORKER_PATH]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         # wait for ready line
         try:
+            assert proc.stdout
             ready = proc.stdout.readline()
             obj = json.loads(ready) if ready else {}
             if not obj.get("ready"):
-                raise RuntimeError(f"vision worker not ready: {ready[:200]}")
+                err = ""
+                try:
+                    if proc.stderr:
+                        err = proc.stderr.read()[-500:]
+                except Exception:
+                    pass
+                raise RuntimeError(f"vision worker not ready: {ready[:200]} {err[:300]}")
         except Exception as e:
             try:
                 proc.kill()
+                proc.communicate(timeout=2)
             except Exception:
                 pass
             raise RuntimeError(f"vision worker failed to start: {e}")
@@ -66,43 +118,58 @@ def _ensure_vision_worker() -> subprocess.Popen:
 
 
 def _vision_worker_call(req: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
+    global _VISION_WORKER
     with _VISION_LOCK:
         proc = _ensure_vision_worker()
         try:
             assert proc.stdin and proc.stdout
             proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             proc.stdin.flush()
-            # simple blocking readline; worker returns one JSON line per request
-            line = queue.Queue()
-            def read_line():
+            line: queue.Queue[Any] = queue.Queue()
+
+            def read_line() -> None:
                 try:
                     line.put(proc.stdout.readline())
                 except Exception as e:
                     line.put(e)
+
             t = threading.Thread(target=read_line, daemon=True)
             t.start()
             t.join(timeout)
             if t.is_alive():
+                err = ""
                 try:
                     proc.kill()
-                except Exception:
-                    pass
-                global _VISION_WORKER
+                    _, stderr = proc.communicate(timeout=3)
+                    err = (stderr or "")[-1000:]
+                except Exception as e:
+                    err = f"{err}\n{e}"[-1000:]
                 _VISION_WORKER = None
-                return {"ok": False, "error": f"vision worker timeout after {timeout}s"}
+                return {"ok": False, "error": f"vision worker timeout after {timeout}s", "stderr": err[-1000:]}
             item = line.get()
             if isinstance(item, Exception):
                 raise item
             if not item:
-                raise RuntimeError("vision worker closed stdout")
+                err = ""
+                try:
+                    if proc.poll() is not None:
+                        _, stderr = proc.communicate(timeout=2)
+                        err = (stderr or "")[-1000:]
+                except Exception:
+                    pass
+                _VISION_WORKER = None
+                return {"ok": False, "error": f"vision worker closed stdout: {err[-300:]}"}
             return json.loads(item)
         except Exception as e:
+            err = ""
             try:
                 proc.kill()
+                _, stderr = proc.communicate(timeout=2)
+                err = (stderr or "")[-1000:]
             except Exception:
                 pass
             _VISION_WORKER = None
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": str(e), "stderr": err[-1000:]}
 
 
 def _stop_vision_worker():
@@ -343,7 +410,7 @@ def desktop_windows() -> list[dict[str, Any]]:
     return wins
 
 
-@mcp.tool(description="Focus/activate a window by id or name substring.")
+@mcp.tool(description="Focus window by id or by name substring")
 def desktop_focus_window(window_id: str | None = None, name: str | None = None) -> dict[str, Any]:
     body: dict[str, Any] = {}
     if window_id:
@@ -356,8 +423,22 @@ def desktop_focus_window(window_id: str | None = None, name: str | None = None) 
         _docker(["xdotool", "windowactivate", "--sync", str(window_id)])
         return {"status": "ok", "id": window_id}
     if name:
-        wid = _docker(["xdotool", "search", "--name", "--onlyvisible", name]).stdout.splitlines()[0].strip()
-        _docker(["xdotool", "windowactivate", "--sync", wid])
+        wid = None
+        for cmd in (["xdotool", "search", "--name", "--onlyvisible", name], ["xdotool", "search", "--name", name]):
+            r = subprocess.run(["docker", "exec", "-e", "DISPLAY=:1", CONTAINER, *cmd], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            found = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if r.returncode == 0 and found:
+                wid = found[-1]
+                break
+        if not wid:
+            needle = name.lower()
+            for w in desktop_windows():
+                if needle in str(w.get("name", "")).lower():
+                    wid = str(w.get("id"))
+                    break
+        if not wid:
+            return {"status": "error", "error": f"window not found: {name}"}
+        _docker(["xdotool", "windowactivate", "--sync", str(wid)])
         return {"status": "ok", "id": wid, "name": name}
     return {"status": "error", "error": "window_id or name required"}
 
@@ -455,31 +536,60 @@ def _get_laya():
 
 @mcp.tool(description="Detect objects with Mirage (persistent worker). Returns objects with score >= min_score. Use for semantic visual targets like dog/car.")
 def desktop_detect_objects(query: str | None = None, min_score: float = 0.5, max_objects: int = 20, region: list[int] | None = None) -> dict[str, Any]:
-    return _vision_worker_call({"cmd": "detect_objects", "query": query, "min_score": min_score, "max_objects": max_objects, "region": region}, timeout=120)
+    # First Mirage run can download/load weights; allow generous timeout.
+    return _vision_worker_call({"cmd": "detect_objects", "query": query, "min_score": min_score, "max_objects": max_objects, "region": region}, timeout=180)
 
 
-@mcp.tool(description="Decide which observed candidate matches a goal using Laya (typed choice). Candidates: list of {id,label,cx,cy,...}. Returns selected candidate + confidence.")
+@mcp.tool(description="Decide which observed candidate matches a goal using Laya (typed choice). Candidates: list of {id,label,cx,cy,...}. Returns selected candidate + confidence. Lazy-loads model.")
 def desktop_decide(goal: str, candidates: list[dict[str, Any]], threshold: float = 0.7) -> dict[str, Any]:
     if not candidates:
         return {"status": "needs_fallback", "reason": "no candidates"}
+    # Deterministic fast path: exact/substring label match against goal tokens.
+    goal_l = (goal or "").lower()
+    scored = []
+    for i, c in enumerate(candidates):
+        label = str(c.get("label") or c.get("text") or c.get("name") or c.get("id") or i).lower()
+        score = 0.0
+        if label and label in goal_l:
+            score = 0.95
+        else:
+            toks = [t for t in re.findall(r"[a-z0-9]+", label) if len(t) > 2]
+            if toks:
+                score = sum(1 for t in toks if t in goal_l) / len(toks)
+        scored.append((score, i, c))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best_score, best_i, best_c = scored[0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    if best_score >= 0.8 and (best_score - second) >= 0.2:
+        return {"status": "selected", "goal": goal, "selected": best_c, "choice": str(best_c.get("id", best_i)), "confidence": float(best_score), "latency_ms": 0, "method": "deterministic"}
+    # Optional Laya fallback (lazy, bounded). Disabled by default because predict can be slow/hang on some hosts.
+    if os.environ.get("KDE_ENABLE_LAYA_DECIDE") != "1":
+        return {"status": "needs_fallback", "reason": "ambiguous candidates; deterministic match below threshold", "goal": goal, "confidence": float(best_score), "method": "deterministic"}
     options = []
     for i, c in enumerate(candidates):
         cid = str(c.get("id", i))
-        label = str(c.get("label") or c.get("text") or cid)
+        label = str(c.get("label") or c.get("text") or c.get("name") or cid)
         options.append(f"{cid}: {label}")
     options.append("none: none of the candidates match")
-    agent = _get_laya()
+    try:
+        agent = _get_laya()
+    except Exception as e:
+        return {"status": "needs_fallback", "reason": f"laya unavailable: {e}", "goal": goal, "confidence": float(best_score)}
     state = {"goal": goal, "candidates": candidates}
-    questions = {"pick": {"type": "choice", "question": f"Which candidate best matches the goal: {goal}?", "options": options}}
+    criteria = {opt: opt for opt in options}
+    questions = {"pick": {"type": "choice", "instructions": f"Select the candidate that best matches the goal: {goal}. Return none if no candidate matches.", "question": f"Which candidate best matches the goal: {goal}?", "criteria": criteria}}
     t0 = time.time()
-    out = agent.predict(state, questions)
+    try:
+        out = agent.predict(state, questions)
+    except Exception as e:
+        return {"status": "needs_fallback", "reason": f"laya predict failed: {e}", "goal": goal, "latency_ms": int((time.time()-t0)*1000), "confidence": float(best_score)}
     ms = int((time.time() - t0) * 1000)
-    pick = out.get("pick", out)
+    pick = out.get("pick", out) if isinstance(out, dict) else {}
     probs = pick.get("probabilities") or pick.get("scores") or {}
     choice = pick.get("choice") or pick.get("answer") or pick.get("selected")
     if isinstance(choice, int) and 0 <= choice < len(options):
         choice = options[choice]
-    if not choice and probs:
+    if not choice and isinstance(probs, dict) and probs:
         choice = max(probs, key=probs.get)
     conf = float(probs.get(choice, 0.0)) if isinstance(probs, dict) else 0.0
     selected = None
@@ -488,53 +598,8 @@ def desktop_decide(goal: str, candidates: list[dict[str, Any]], threshold: float
             selected = candidates[i]
             break
     status = "selected" if selected and conf >= threshold and not str(choice).startswith("none:") else "needs_fallback"
-    return {"status": status, "goal": goal, "selected": selected, "choice": choice, "confidence": conf, "latency_ms": ms, "options": options}
+    return {"status": status, "goal": goal, "selected": selected, "choice": choice, "confidence": conf, "latency_ms": ms, "method": "laya"}
 
-
-def _pyautogui_code(code: str, timeout: int = 60) -> dict[str, Any]:
-    script = (
-        "import json,pyautogui,traceback; pyautogui.FAILSAFE=False; pyautogui.PAUSE=0.05\n"
-        "try:\n"
-        + "\n".join("    " + l for l in code.splitlines()) +
-        "\nexcept Exception as e:\n    print(json.dumps({'ok':False,'error':str(e),'trace':traceback.format_exc()[-2000:]}))\n"
-    )
-    cmd = ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", "-e", "XAUTHORITY=/config/.Xauthority",
-           "-u", "abc", CONTAINER, "/opt/openadapt-venv/bin/python", "-"]
-    p = subprocess.run(cmd, input=script, text=True, capture_output=True, timeout=timeout)
-    out = p.stdout.strip().splitlines()
-    result = None
-    for line in reversed(out):
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                result = json.loads(line)
-                break
-            except Exception:
-                pass
-    return {"exit_code": p.returncode, "result": result, "stdout": p.stdout[-4000:], "stderr": p.stderr[-4000:]}
-
-
-def _container_venv_python(script: str, timeout: int = 30) -> dict[str, Any]:
-    """Run Python in container openadapt venv (has numpy/PIL/RapidOCR). Returns parsed JSON result."""
-    cmd = ["docker", "exec", "-i", "-e", f"DISPLAY={DISPLAY}", "-e", "XAUTHORITY=/config/.Xauthority",
-           CONTAINER, "/opt/openadapt-venv/bin/python", "-"]
-    p = subprocess.run(cmd, input=script, text=True, capture_output=True, timeout=timeout)
-    result = None
-    for line in reversed(p.stdout.strip().splitlines()):
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                result = json.loads(line)
-                break
-            except Exception:
-                pass
-    return {"exit_code": p.returncode, "result": result, "stdout": p.stdout[-4000:], "stderr": p.stderr[-4000:]}
-
-
-@mcp.tool(description="Run PyAutoGUI code on the KDE desktop (DISPLAY=:1). Code runs in Python; set `result` dict or print JSON. Use for quick scripted desktop automation.")
-def desktop_pyautogui(code: str, timeout: int = 60) -> dict[str, Any]:
-    wrapped = code + "\n\nprint(json.dumps({'ok':True,'result': locals().get('result')}))"
-    return _pyautogui_code(wrapped, timeout=timeout)
 
 
 @mcp.tool(description="Fast deterministic screen action: capture with OpenCV, find target by text/color/template, click immediately. Uses persistent worker. No deep checks. strategy: auto|text|color|template|object")
@@ -593,16 +658,6 @@ def desktop_fast_action(
         _docker(["xdotool", "mousemove", str(x), str(y), "click", "1"])
         did = "click"
     return {"ok": True, "action": did, "x": x, "y": y, "target": target, "method": res.get("method"), "ms": res.get("ms"), "resolution": res.get("resolution"), "human": human}
-    if API_URL:
-        try:
-            return _api("POST", "/bash", {"command": command, "timeout": timeout}, timeout=max(timeout + 5, 30))
-        except Exception:
-            pass
-    p = subprocess.run(
-        ["docker", "exec", "-e", f"DISPLAY={DISPLAY}", CONTAINER, "bash", "-lc", command],
-        capture_output=True, text=True, timeout=timeout,
-    )
-    return {"stdout": p.stdout[-100000:], "stderr": p.stderr[-100000:], "exit_code": p.returncode}
 
 
 # --- Workflow recording/replay (deterministic, auto-exec when matched) ---

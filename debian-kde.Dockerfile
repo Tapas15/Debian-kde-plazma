@@ -1,32 +1,36 @@
 # Standalone Debian KDE desktop (browser-accessible via Selkies/Webtop)
-# Includes OpenAdapt Flow + CVUI/RapidOCR quick-detection desktop control stack.
+# Includes RapidOCR/Cactus Mirage quick-detection desktop control stack.
 
 FROM lscr.io/linuxserver/webtop:debian-kde
 
 ENV DEBIAN_FRONTEND=noninteractive \
     UV_LINK_MODE=copy \
-    PATH="/opt/openadapt-venv/bin:/config/.local/bin:${PATH}"
+    HF_HOME=/config/.cache/huggingface \
+    XDG_CACHE_HOME=/config/.cache \
+    PATH="/opt/kde-venv/bin:/config/.local/bin:${PATH}"
 
-# Desktop control + build deps for OpenAdapt/CVUI
+# Desktop control + vision stack build/runtime deps
+# xdotool/XTEST for deterministic input, at-spi2 for accessibility tree grounding, OpenCV deps via libgl1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        curl git wget nano python3 python3-venv \
+        curl git wget nano python3 python3-venv python3-gi \
         xdotool scrot xclip xsel wmctrl \
-        gcc pkg-config python3-dev libcairo2-dev libgirepository-2.0-dev \
-        gir1.2-atspi-2.0 libatspi2.0-0 \
-        chromium \
+        at-spi2-core gir1.2-atspi-2.0 libatk-bridge2.0-0 \
+        libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Python 3.12 venv (OpenAdapt Flow supports 3.11/3.12) + OpenAdapt + CVUI
+# Python venv for deterministic vision/control helpers
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && /config/.local/bin/uv python install 3.12 \
-    && /config/.local/bin/uv venv --python 3.12 /opt/openadapt-venv \
-    && /config/.local/bin/uv pip install --python /opt/openadapt-venv/bin/python \
-        "openadapt-flow[browser,linux]" \
+    && /config/.local/bin/uv venv --python 3.12 /opt/kde-venv \
+    && /config/.local/bin/uv pip install --python /opt/kde-venv/bin/python \
         rapidocr-onnxruntime opencv-python-headless \
-        pyautogui python-xlib pillow mouseinfo \
-    && /opt/openadapt-venv/bin/python -m playwright install chromium || true
+        pillow numpy cactus-compute
 
+# Optional: bake Mirage weights/engine during image build to avoid first-run download.
+# Uncomment when building with network/cache available:
+# RUN HF_HOME=/config/.cache/huggingface XDG_CACHE_HOME=/config/.cache \
+#     /opt/kde-venv/bin/python -c "import cactus; cactus.Mirage()" || true
 
 # Custom control API (installed at build time; started by s6 at container boot)
 COPY debian/control-api.py /usr/local/bin/control-api.py
