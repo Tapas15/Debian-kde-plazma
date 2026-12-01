@@ -358,12 +358,15 @@ def _detect_text_boxes(png: bytes, query: str | None = None, max_items: int = 40
 
 
 @mcp.tool(description="Get desktop info: display, resolution, capabilities.")
-def desktop_info() -> dict[str, Any]:
-    res = _try_api("GET", "/info")
-    if res:
-        return res
-    geo = _docker(["xdotool", "getdisplaygeometry"]).stdout.strip().split()
-    return {"display": DISPLAY, "resolution": {"width": int(geo[0]), "height": int(geo[1])}, "mode": "docker-exec"}
+def desktop_info() -> Any:
+    args = {}
+    def run():
+        res = _try_api("GET", "/info")
+        if res:
+            return {"ok": True, "status": "ok", **res}
+        geo = _docker(["xdotool", "getdisplaygeometry"], timeout=10).stdout.strip().split()
+        return {"ok": True, "status": "ok", "display": DISPLAY, "resolution": {"width": int(geo[0]), "height": int(geo[1])}, "mode": "docker-exec"}
+    return _tool("desktop_info", args, run)
 
 
 @mcp.tool(description="Capture the KDE desktop screenshot as PNG.")
@@ -372,38 +375,44 @@ def desktop_screenshot() -> Image:
     if res and "image" in res:
         return Image(data=base64.b64decode(res["image"]), format="png")
     remote = "/tmp/kde_mcp_shot.png"
-    _docker(["scrot", "-p", "-o", remote])
-    p = subprocess.run(["docker", "exec", CONTAINER, "base64", "-w0", remote], check=True, capture_output=True, text=True)
+    _docker(["scrot", "-p", "-o", remote], timeout=15)
+    p = subprocess.run(["docker", "exec", CONTAINER, "base64", "-w0", remote], check=True, capture_output=True, text=True, timeout=15)
     return Image(data=base64.b64decode(p.stdout), format="png")
 
 
 @mcp.tool(description="Observe desktop state for agent loop: resolution, mouse, active window. Use with desktop_screenshot for visual state.")
-def desktop_observe() -> dict[str, Any]:
-    res = _try_api("GET", "/observe")
-    if res:
-        return res
-    info = desktop_info()
-    mouse = desktop_mouse_position()
-    try:
-        active = desktop_active_window()
-    except Exception as e:
-        active = {"error": str(e)}
-    return {"display": info.get("display", DISPLAY), "resolution": info.get("resolution"), "mouse": mouse, "active_window": active}
+def desktop_observe() -> Any:
+    args = {}
+    def run():
+        res = _try_api("GET", "/observe")
+        if res:
+            return {"ok": True, "status": "ok", **res}
+        info = desktop_info()
+        mouse = desktop_mouse_position()
+        try:
+            active = desktop_active_window()
+        except Exception as e:
+            active = {"error": str(e)}
+        return {"ok": True, "status": "ok", "display": info.get("display", DISPLAY) if isinstance(info, dict) else DISPLAY, "resolution": info.get("resolution") if isinstance(info, dict) else None, "mouse": mouse, "active_window": active}
+    return _tool("desktop_observe", args, run)
 
 
 @mcp.tool(description="Get current mouse pointer position.")
-def desktop_mouse_position() -> dict[str, int]:
-    res = _try_api("GET", "/mouse")
-    if res:
-        return res
-    out = _docker(["xdotool", "getmouselocation", "--shell"]).stdout
-    vals = {}
-    for line in out.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            if k in ("X", "Y"):
-                vals[k.lower()] = int(v)
-    return {"x": vals.get("x", 0), "y": vals.get("y", 0)}
+def desktop_mouse_position() -> Any:
+    args = {}
+    def run():
+        res = _try_api("GET", "/mouse")
+        if res:
+            return {"ok": True, "status": "ok", **res}
+        out = _docker(["xdotool", "getmouselocation", "--shell"], timeout=10).stdout
+        vals = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k in ("X", "Y") and v.lstrip("-").isdigit():
+                    vals[k.lower()] = int(v)
+        return {"ok": True, "status": "ok", "x": vals.get("x", 0), "y": vals.get("y", 0)}
+    return _tool("desktop_mouse_position", args, run)
 
 
 

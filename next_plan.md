@@ -23,9 +23,9 @@ Stabilize Mirage MCP object detection as a bounded fallback in the deterministic
 
 ### Bytebot
 - [x] **Idempotent app launch/focus**: `desktop_launch` checks window_name, focuses existing window, returns `already_running`; re-test passed.
-- [~] **Typed action schema/dispatcher**: most core tools return normalized dicts via `_tool`; legacy workflow tools still not fully normalized/validated.
+- [~] **Typed action schema/dispatcher**: core tools now return normalized dicts via `_tool`; workflow tools still need full normalization/validation.
 - [ ] **Scoped file ops**: read/write/list under allowed roots only; realpath normalize; temp-write then move; explicit success/error.
-- [~] **Action correlation/audit record**: `.kilo/runs/actions-YYYYMMDD.jsonl` via `_audit/_tool`; `desktop_run_log` added; not all legacy tools wrapped.
+- [~] **Action correlation/audit record**: `.kilo/runs/actions-YYYYMMDD.jsonl` via `_audit/_tool`; `desktop_run_log` added; workflow tools not fully wrapped.
 
 
 
