@@ -1013,18 +1013,18 @@ def _wf_call_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if not callable(fn):
         return {"ok": False, "tool": tool, "error": "unknown tool"}
     try:
-        # unwrap FastMCP tool objects if needed
         target = getattr(fn, "fn", fn)
         res = target(**(args or {}))
         if hasattr(res, "data") and hasattr(res, "_format"):
-            return {"ok": True, "tool": tool, "result": {"image": True, "bytes": len(res.data)}}
-        return {"ok": True, "tool": tool, "result": res}
+            return {"ok": True, "tool": tool, "result": {"image": True, "bytes": len(getattr(res, 'data', b''))}}
+        ok = bool(res.get("ok", res.get("status") not in ("error", "needs_human"))) if isinstance(res, dict) else True
+        return {"ok": ok, "tool": tool, "result": res}
     except Exception as e:
-        return {"ok": False, "tool": tool, "error": str(e)}
+        return {"ok": False, "tool": tool, "error": str(e)[:300]}
 
 
 _ALLOWED_WF_TOOLS = {
-    "desktop_info","desktop_screenshot","desktop_observe","desktop_mouse_position","desktop_move","desktop_click",
+    "desktop_info","desktop_observe","desktop_mouse_position","desktop_move","desktop_click",
     "desktop_drag","desktop_scroll","desktop_type","desktop_key","desktop_active_window","desktop_windows",
     "desktop_focus_window","desktop_launch","desktop_wait","desktop_clipboard_get","desktop_clipboard_set",
     "desktop_detect_text","desktop_fast_action","desktop_bash"
@@ -1039,110 +1039,142 @@ def _wf_verify(verify: dict[str, Any] | None) -> dict[str, Any]:
         needle = str(verify.get("text", "")).lower()
         try:
             w = desktop_active_window()
-            name = str(w.get("name", "")).lower()
+            if isinstance(w, dict):
+                name = str(w.get("name", "")).lower()
+            else:
+                name = str(w).lower()
             ok = needle in name if needle else True
-            return {"ok": ok, "type": vtype, "actual": w.get("name"), "expected": verify.get("text")}
+            return {"ok": ok, "type": vtype, "actual": name, "expected": verify.get("text")}
         except Exception as e:
-            return {"ok": False, "type": vtype, "error": str(e)}
+            return {"ok": False, "type": vtype, "error": str(e)[:300]}
     if vtype == "ocr_contains":
         needle = str(verify.get("text", ""))
         try:
             det = desktop_detect_text(query=needle, max_items=20)
-            ok = int(det.get("count", 0)) > 0
-            return {"ok": ok, "type": vtype, "expected": needle, "count": det.get("count", 0)}
+            count = int(det.get("count", 0)) if isinstance(det, dict) else 0
+            ok = count > 0
+            return {"ok": ok, "type": vtype, "expected": needle, "count": count}
         except Exception as e:
-            return {"ok": False, "type": vtype, "error": str(e)}
+            return {"ok": False, "type": vtype, "error": str(e)[:300]}
     return {"ok": False, "error": f"unknown verify type: {vtype}"}
 
 
 @mcp.tool(description="List saved deterministic KDE workflows.")
-def desktop_workflow_list() -> dict[str, Any]:
-    items = []
-    for wf in _wf_load_all():
-        items.append({
-            "name": wf.get("name"), "command": wf.get("command"), "verified": bool(wf.get("verified", False)),
-            "steps": len(wf.get("steps", [])), "file": wf.get("_file"), "updated_at": wf.get("updated_at"),
-        })
-    return {"count": len(items), "workflows": items}
+def desktop_workflow_list() -> Any:
+    args = {}
+    def run():
+        items = []
+        for wf in _wf_load_all():
+            items.append({
+                "name": wf.get("name"), "command": wf.get("command"), "verified": bool(wf.get("verified", False)),
+                "steps": len(wf.get("steps", [])), "file": wf.get("_file"), "updated_at": wf.get("updated_at"),
+            })
+        return {"ok": True, "status": "ok", "count": len(items), "workflows": items}
+    return _tool("desktop_workflow_list", args, run)
 
 
 @mcp.tool(description="Run a saved deterministic workflow by name/command. Verified workflows execute directly with no model planning.")
-def desktop_workflow_run(command: str, dry_run: bool = False) -> dict[str, Any]:
-    wf = _wf_find(command)
-    if not wf:
-        return {"ok": False, "error": "workflow not found", "command": command}
-    if not wf.get("verified", False):
-        return {"ok": False, "error": "workflow not verified", "workflow": wf.get("name")}
-    steps = wf.get("steps", [])
-    if dry_run:
-        return {"ok": True, "dry_run": True, "workflow": wf.get("name"), "steps": steps}
-    results = []
-    for i, step in enumerate(steps):
-        tool = str(step.get("tool", ""))
-        args = step.get("args") or {}
-        if tool not in _ALLOWED_WF_TOOLS:
-            return {"ok": False, "error": f"tool not allowed: {tool}", "step": i, "results": results}
-        r = _wf_call_tool(tool, args if isinstance(args, dict) else {})
-        results.append({"step": i, **r})
-        if not r.get("ok"):
-            return {"ok": False, "error": "step failed", "step": i, "workflow": wf.get("name"), "results": results}
-    v = _wf_verify(wf.get("verify") if isinstance(wf.get("verify"), dict) else None)
-    return {"ok": bool(v.get("ok")), "workflow": wf.get("name"), "steps_executed": len(results), "results": results, "verify": v}
+def desktop_workflow_run(command: str, dry_run: bool = False) -> Any:
+    args = {"command": command, "dry_run": dry_run}
+    def run():
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command required")
+        wf = _wf_find(command)
+        if not wf:
+            return {"ok": False, "status": "not_found", "error": "workflow not found", "command": command}
+        if not wf.get("verified", False):
+            return {"ok": False, "status": "not_verified", "error": "workflow not verified", "workflow": wf.get("name")}
+        steps = wf.get("steps", [])
+        if dry_run:
+            return {"ok": True, "status": "ok", "dry_run": True, "workflow": wf.get("name"), "steps": steps}
+        results = []
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                return {"ok": False, "status": "error", "error_code": "invalid_step", "error": "invalid step", "step": i, "results": results}
+            tool = str(step.get("tool", ""))
+            args_ = step.get("args") or {}
+            if tool not in _ALLOWED_WF_TOOLS:
+                return {"ok": False, "status": "error", "error_code": "tool_not_allowed", "error": f"tool not allowed: {tool}", "step": i, "results": results}
+            r = _wf_call_tool(tool, args_ if isinstance(args_, dict) else {})
+            results.append({"step": i, **r})
+            if not r.get("ok"):
+                return {"ok": False, "status": "error", "error": "step failed", "step": i, "workflow": wf.get("name"), "results": results}
+        v = _wf_verify(wf.get("verify") if isinstance(wf.get("verify"), dict) else None)
+        return {"ok": bool(v.get("ok")), "status": "ok" if v.get("ok") else "verify_failed", "workflow": wf.get("name"), "steps_executed": len(results), "results": results, "verify": v}
+    return _tool("desktop_workflow_run", args, run)
 
 
 @mcp.tool(description="Delete a saved workflow by name/command.")
-def desktop_workflow_delete(command: str) -> dict[str, Any]:
-    wf = _wf_find(command)
-    if not wf:
-        return {"ok": False, "error": "workflow not found", "command": command}
-    p = Path(str(wf.get("_file")))
-    if p.exists():
-        p.unlink()
-    return {"ok": True, "deleted": str(p), "workflow": wf.get("name")}
+def desktop_workflow_delete(command: str) -> Any:
+    args = {"command": command}
+    def run():
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command required")
+        wf = _wf_find(command)
+        if not wf:
+            return {"ok": False, "status": "not_found", "error": "workflow not found", "command": command}
+        p = Path(str(wf.get("_file")))
+        if p.exists():
+            p.unlink()
+        return {"ok": True, "status": "ok", "deleted": str(p), "workflow": wf.get("name")}
+    return _tool("desktop_workflow_delete", args, run)
 
 
 @mcp.tool(description="Execute deterministic steps and auto-record as verified workflow on success. Used for repeatable desktop actions.")
-def desktop_sequence(command: str, steps: list[dict[str, Any]], record_on_success: bool = True, verify: dict[str, Any] | None = None, name: str | None = None) -> dict[str, Any]:
-    if not isinstance(steps, list) or not steps:
-        return {"ok": False, "error": "steps required"}
-    results = []
-    for i, step in enumerate(steps):
-        if not isinstance(step, dict):
-            return {"ok": False, "error": "invalid step", "step": i, "results": results}
-        tool = str(step.get("tool", ""))
-        args = step.get("args") or {}
-        if tool not in _ALLOWED_WF_TOOLS:
-            return {"ok": False, "error": f"tool not allowed: {tool}", "step": i, "results": results}
-        r = _wf_call_tool(tool, args if isinstance(args, dict) else {})
-        results.append({"step": i, **r})
-        if not r.get("ok"):
-            return {"ok": False, "error": "step failed", "step": i, "results": results, "recorded": False}
-    v = _wf_verify(verify if isinstance(verify, dict) else None)
-    ok = bool(v.get("ok"))
-    recorded = None
-    if ok and record_on_success:
-        wf = {
-            "name": name or command,
-            "command": command,
-            "verified": True,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "steps": steps,
-            "verify": verify,
-        }
-        p = _wf_save(wf)
-        recorded = str(p)
-    return {"ok": ok, "command": command, "steps_executed": len(results), "results": results, "verify": v, "recorded": recorded}
+def desktop_sequence(command: str, steps: list[dict[str, Any]], record_on_success: bool = True, verify: dict[str, Any] | None = None, name: str | None = None) -> Any:
+    args = {"command": command, "steps": len(steps) if isinstance(steps, list) else None, "record_on_success": record_on_success, "verify": verify, "name": name}
+    def run():
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command required")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("steps required")
+        if len(steps) > 50:
+            raise ValueError("too many steps")
+        results = []
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                return {"ok": False, "status": "error", "error_code": "invalid_step", "error": "invalid step", "step": i, "results": results}
+            tool = str(step.get("tool", ""))
+            args_ = step.get("args") or {}
+            if tool not in _ALLOWED_WF_TOOLS:
+                return {"ok": False, "status": "error", "error_code": "tool_not_allowed", "error": f"tool not allowed: {tool}", "step": i, "results": results}
+            r = _wf_call_tool(tool, args_ if isinstance(args_, dict) else {})
+            results.append({"step": i, **r})
+            if not r.get("ok"):
+                return {"ok": False, "status": "error", "error": "step failed", "step": i, "results": results, "recorded": False}
+        v = _wf_verify(verify if isinstance(verify, dict) else None)
+        ok = bool(v.get("ok"))
+        recorded = None
+        if ok and record_on_success:
+            wf = {
+                "name": name or command,
+                "command": command,
+                "verified": True,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "steps": steps,
+                "verify": verify,
+            }
+            p = _wf_save(wf)
+            recorded = str(p)
+        return {"ok": ok, "status": "ok" if ok else "verify_failed", "command": command, "steps_executed": len(results), "results": results, "verify": v, "recorded": recorded}
+    return _tool("desktop_sequence", args, run)
 
 
 @mcp.tool(description="Run command by saved workflow first. If a verified workflow matches, executes it immediately. Otherwise returns not_found.")
-def desktop_do(command: str, dry_run: bool = False) -> dict[str, Any]:
-    wf = _wf_find(command)
-    if wf and wf.get("verified", False):
-        r = desktop_workflow_run(command, dry_run=dry_run)
-        r["source"] = "workflow"
-        return r
-    return {"ok": False, "source": "none", "error": "no verified workflow matched", "command": command}
+def desktop_do(command: str, dry_run: bool = False) -> Any:
+    args = {"command": command, "dry_run": dry_run}
+    def run():
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command required")
+        wf = _wf_find(command)
+        if wf and wf.get("verified", False):
+            r = desktop_workflow_run(command, dry_run=dry_run)
+            if isinstance(r, dict):
+                r["source"] = "workflow"
+            return r
+        return {"ok": False, "status": "not_found", "source": "none", "error": "no verified workflow matched", "command": command}
+    return _tool("desktop_do", args, run)
 
 
 if __name__ == "__main__":

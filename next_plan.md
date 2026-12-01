@@ -17,15 +17,15 @@ Stabilize Mirage MCP object detection as a bounded fallback in the deterministic
 
 ### Sandbar
 - [x] **Fixed X11 input primitive**: `kde_xinput` (libxdo+XTEST, `XSync`, key/button validation, focus guard arg) built/rebuilt in container; core input tools use it with xdotool fallback.
-- [x] **Hard per-action deadlines**: core MCP tools wrapped via `_tool` with timeout capture, typed error codes (`timeout/invalid_input/internal_error`), and docker/worker timeouts.
-- [x] **Strict fail-closed validation**: coords/region/button/key/scroll/strategy/threshold/score/limits validated; invalid calls return `invalid_input`; clipboard/text lengths bounded.
+- [x] **Hard per-action deadlines**: core MCP tools + workflow tools wrapped via `_tool` with timeout capture, typed error codes (`timeout/invalid_input/internal_error`), and docker/worker timeouts.
+- [x] **Strict fail-closed validation**: coords/region/button/key/scroll/strategy/threshold/score/limits validated; workflow command/steps/tool allowlist verified; invalid calls return typed errors.
 - [~] **Pinned reproducible runtime**: Dockerfile updated for `/opt/kde-venv` deps/cache env; running container not rebuilt.
 
 ### Bytebot
 - [x] **Idempotent app launch/focus**: `desktop_launch` checks window_name, focuses existing window, returns `already_running`; re-test passed.
-- [~] **Typed action schema/dispatcher**: core tools now return normalized dicts via `_tool`; workflow tools still need full normalization/validation.
+- [x] **Typed action schema/dispatcher**: core and workflow tools normalized via `_tool`; workflow results include ok/status and tool allowlist checks.
 - [ ] **Scoped file ops**: read/write/list under allowed roots only; realpath normalize; temp-write then move; explicit success/error.
-- [~] **Action correlation/audit record**: `.kilo/runs/actions-YYYYMMDD.jsonl` via `_audit/_tool`; `desktop_run_log` added; workflow tools not fully wrapped.
+- [x] **Action correlation/audit record**: `.kilo/runs/actions-YYYYMMDD.jsonl` via `_audit/_tool`; `desktop_run_log` added; workflow tools now audited.
 
 
 
